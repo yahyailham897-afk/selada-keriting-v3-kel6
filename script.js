@@ -223,6 +223,8 @@
             .filter(function (r) { return isFinite(r.tanah) && !isDummyOrInvalidSensorRow(r); });
     }
     var fbQuotaLimitedUntil = 0;
+    var wasInLocalFallbackMode = false;
+    var lastCloudRecoverySyncAt = 0;
     function isFirebaseQuotaError(status, msg) {
         if (status === 402 || status === 429 || status === 403) return true;
         var m = String(msg || '').toLowerCase();
@@ -408,6 +410,19 @@
         return [];
     }
 
+    function isRealSensorRecord(r) {
+        if (!r || typeof r !== 'object') return false;
+        if (r.isReal === false) return false;
+        var src = String(r.source || '').toLowerCase();
+        if (src === 'rapikan' || src === 'sim_dec' || src === 'dummy') return false;
+        var md = String(r.mode || '').toLowerCase();
+        var kt = String(r.keterangan || '').toLowerCase();
+        if (md.indexOf('rapikan') >= 0 || md.indexOf('simulasi') >= 0 || kt.indexOf('rapikan data alami') >= 0 || kt.indexOf('simulasi otomatis') >= 0) {
+            return false;
+        }
+        return true;
+    }
+
     function enrichCapturedRow(r, fallbackKey) {
         if (!r || typeof r !== 'object') return null;
         var normObj = Object.assign({}, r);
@@ -415,6 +430,8 @@
         if (normObj.udara === undefined && normObj.kelembapan_udara === undefined) normObj.udara = normObj['Kelembapan Udara (%)'] !== undefined ? normObj['Kelembapan Udara (%)'] : (normObj.humidity !== undefined ? normObj.humidity : normObj.rh);
         if (normObj.tanah === undefined && normObj.kelembapan_tanah === undefined) normObj.tanah = normObj['Kelembapan Tanah (%)'] !== undefined ? normObj['Kelembapan Tanah (%)'] : (normObj.soil !== undefined ? normObj.soil : (normObj.soil_moisture !== undefined ? normObj.soil_moisture : normObj.moisture));
         if (isDummyOrInvalidSensorRow(normObj)) return null;
+        var isRealFlag = isRealSensorRecord(normObj);
+        var srcTag = normObj.source ? String(normObj.source) : (isRealFlag ? 'sensor' : 'rapikan');
         var tanah = Number(normObj.tanah !== undefined ? normObj.tanah : normObj.kelembapan_tanah);
         if (!isFinite(tanah)) return null;
         var suhu = Number(normObj.suhu);
@@ -453,7 +470,12 @@
             maturity: matVal,
             lstm: lstmStr,
             cnn: normObj.cnn || '—',
-            mode: normObj.mode || 'Firebase Cloud'
+            mode: normObj.mode || 'Firebase Cloud',
+            isReal: isRealFlag,
+            source: srcTag,
+            editedBy: normObj.editedBy || undefined,
+            editedAt: normObj.editedAt || undefined,
+            pendingCloudSync: normObj.pendingCloudSync ? true : undefined
         };
     }
 
@@ -671,8 +693,8 @@
             }
         }
 
-        // 2. Gabungkan data tabel permanen (data yang sudah ada tetap terjaga & terkunci)
-        if (Array.isArray(bk.capturedRows) && bk.capturedRows.length) {
+        // 2. Pulihkan data tabel permanen HANYA jika saat ini kosong (Firebase RTDB adalah Single Source of Truth)
+        if (Array.isArray(bk.capturedRows) && bk.capturedRows.length && capturedRows.length === 0) {
             var delSet = {};
             try { JSON.parse(localStorage.getItem('selada_deleted_cap_ids') || '[]').forEach(function (dk) { delSet[dk] = true; }); } catch (e) { }
             var map = {};
@@ -1091,7 +1113,9 @@
             maturity: stg.pct,
             lstm: stg.name + ' (' + hstVal + ' HST · ' + stg.pct + '%)',
             cnn: currentCnnLabel(),
-            mode: 'Sync Node Teman (v3)'
+            mode: 'Sync Node Teman (v3)',
+            isReal: true,
+            source: 'sensor'
         };
     }
 
@@ -1206,116 +1230,138 @@
         return { added: newlyAdded.length, quotaLimited: false };
     }
 
-    async function loadCaptured() {
+    async function loadCaptured(forceCloud) {
         var delSet = deletedCapSet();
         var localList = loadCapturedLocal();
-        var mergedMap = {};
-        function mergeRowKeepExisting(raw, fallbackKey) {
+        var fbAuthoritative = false;
+        var fbMap = {};
+        var serverSync = null;
+
+        function addRowToMap(targetMap, raw, fallbackKey) {
             var e = enrichCapturedRow(raw, fallbackKey);
             if (!e || delSet[e.id] || delSet[e.fbKey]) return;
             var key = normalizeTsWibKey(e.ts) || e.fbKey || e.id;
-            if (key && !mergedMap[key]) mergedMap[key] = e;
+            if (key && !targetMap[key]) targetMap[key] = e;
         }
-        localList.forEach(function (r) { mergeRowKeepExisting(r); });
 
-        // Fallback ke IndexedDB & Mirror jika localStorage kosong/kurang
-        try {
-            var mirror = safeJsonGet(BK_MIRROR_KEY);
-            if (mirror && Array.isArray(mirror.capturedRows)) {
-                mirror.capturedRows.forEach(function (r) { mergeRowKeepExisting(r); });
+        // 0. Jika ada data sensor asli yang tertangkap saat offline (pendingCloudSync), kirim ke Firebase terlebih dahulu
+        if (forceCloud || fbQuotaLimitedUntil <= Date.now()) {
+            var pendingRows = localList.filter(function (r) { return r && r.pendingCloudSync && isRealSensorRecord(r); });
+            if (pendingRows.length) {
+                try {
+                    var pendPatch = {};
+                    pendingRows.forEach(function (pr) {
+                        var copy = Object.assign({}, pr);
+                        delete copy.pendingCloudSync;
+                        copy.isReal = true;
+                        if (!copy.source) copy.source = 'sensor';
+                        pendPatch[copy.fbKey || copy.id] = copy;
+                    });
+                    var pPendRes = await fetch(permanentBaseUrl() + '.json', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(pendPatch)
+                    });
+                    if (isFirebaseQuotaError(pPendRes.status)) {
+                        fbQuotaLimitedUntil = Date.now() + 90000;
+                        wasInLocalFallbackMode = true;
+                    }
+                } catch (ePend) { }
             }
-            var idbBk = await readBackupIdb();
-            if (idbBk && Array.isArray(idbBk.capturedRows)) {
-                idbBk.capturedRows.forEach(function (r) { mergeRowKeepExisting(r); });
-            }
-        } catch (eIdb) { }
+        }
 
-        // 1. Muat dari Firebase RTDB permanen (hanya jika tidak sedang limit kuota)
-        if (fbQuotaLimitedUntil <= Date.now()) {
+        // 1. Muat dari Firebase RTDB permanen sebagai Single Source of Truth
+        if (forceCloud || fbQuotaLimitedUntil <= Date.now()) {
             try {
                 var ctrlFb = new AbortController();
-                var toFb = setTimeout(function () { ctrlFb.abort(); }, 6000);
+                var toFb = setTimeout(function () { ctrlFb.abort(); }, 7000);
                 var fbUrl = permanentBaseUrl() + '.json?orderBy=' + encodeURIComponent('"$key"') + '&limitToLast=' + MAX_CAP;
                 var res = await fetch(fbUrl, { signal: ctrlFb.signal, cache: 'no-store' });
                 if (isFirebaseQuotaError(res.status)) {
-                    fbQuotaLimitedUntil = Date.now() + 180000;
+                    fbQuotaLimitedUntil = Date.now() + 90000;
+                    wasInLocalFallbackMode = true;
                 } else {
                     if (!res.ok) {
                         res = await fetch(permanentBaseUrl() + '.json', { signal: ctrlFb.signal, cache: 'no-store' });
                     }
                     if (isFirebaseQuotaError(res.status)) {
-                        fbQuotaLimitedUntil = Date.now() + 180000;
+                        fbQuotaLimitedUntil = Date.now() + 90000;
+                        wasInLocalFallbackMode = true;
                     } else if (res.ok) {
                         var data = await res.json();
+                        fbAuthoritative = true;
+                        fbQuotaLimitedUntil = 0;
+                        if (wasInLocalFallbackMode || autoSync.statusText === 'Mode Lokal (Firebase Limit)' || autoSync.status === 'error') {
+                            wasInLocalFallbackMode = false;
+                            autoSync.status = autoSync.enabled ? 'ok' : 'paused';
+                            autoSync.statusText = autoSync.enabled ? 'Auto-Sync 10 Menit Aktif' : 'Auto-Sync Dijeda (OFF)';
+                            autoSync.errorMsg = '';
+                        }
                         var fbList = normalizeCapturedMap(data);
-                        fbList.forEach(function (r) { mergeRowKeepExisting(r, r.fbKey || r.id); });
+                        fbList.forEach(function (r) { addRowToMap(fbMap, r, r.fbKey || r.id); });
                     }
                 }
                 clearTimeout(toFb);
             } catch (e) { }
         }
 
-        // 2. Sinkron dengan backend Python (/api/captured) agar captured_permanen.json & Cloud selaras
-        var serverSync = null;
-        var backendOrigRows = [];
-        try {
-            var apiBase = camApiBase();
-            var bRes = await fetch(apiBase + '/api/captured?hydrate=1&firebase_url=' + encodeURIComponent(S.firebase || DEF.firebase), { cache: 'no-store' });
-            if (bRes.ok) {
-                var bJson = await bRes.json();
-                if (bJson && Array.isArray(bJson.rows)) {
-                    backendOrigRows = bJson.rows.slice();
-                    bJson.rows.forEach(function (r) { mergeRowKeepExisting(r); });
+        // 2. Sinkron dengan backend Python (/api/captured) hanya untuk metadata sync (atau fallback jika Firebase offline)
+        if (!fbAuthoritative || cam.proxyOk !== false) {
+            try {
+                var apiBase = camApiBase();
+                var bRes = await fetch(apiBase + '/api/captured?hydrate=1&firebase_url=' + encodeURIComponent(S.firebase || DEF.firebase), { cache: 'no-store' });
+                if (bRes.ok) {
+                    var bJson = await bRes.json();
+                    if (!fbAuthoritative && bJson && Array.isArray(bJson.rows)) {
+                        bJson.rows.forEach(function (r) { addRowToMap(fbMap, r); });
+                    }
+                    if (bJson && bJson.sync) serverSync = bJson.sync;
                 }
-                if (bJson && bJson.sync) serverSync = bJson.sync;
-            }
-        } catch (e) { }
+            } catch (e) { }
+        }
 
-        var all = Object.keys(mergedMap).map(function (k) { return mergedMap[k]; });
+        // 3. Jika Firebase tidak terjangkau (offline / limit), gunakan cache lokal sementara (read-only cache)
+        if (!fbAuthoritative) {
+            localList.forEach(function (r) { addRowToMap(fbMap, r); });
+            try {
+                var mirror = safeJsonGet(BK_MIRROR_KEY);
+                if (mirror && Array.isArray(mirror.capturedRows)) {
+                    mirror.capturedRows.forEach(function (r) { addRowToMap(fbMap, r); });
+                }
+                var idbBk = await readBackupIdb();
+                if (idbBk && Array.isArray(idbBk.capturedRows)) {
+                    idbBk.capturedRows.forEach(function (r) { addRowToMap(fbMap, r); });
+                }
+            } catch (eIdb) { }
+        }
+
+        var all = Object.keys(fbMap).map(function (k) { return fbMap[k]; });
         all.sort(function (a, b) { return (Number(b.t) || 0) - (Number(a.t) || 0); });
         capturedRows = all.slice(0, MAX_CAP);
-        try {
-            if (!localStorage.getItem('selada_reset_dec_12456_zero_v1')) {
-                var targetZero = { '2026-12-01': 1, '2026-12-02': 1, '2026-12-04': 1, '2026-12-05': 1, '2026-12-06': 1 };
-                var zeroPatch = {};
-                capturedRows = capturedRows.filter(function (r) {
-                    var dk = rowDateKeyWib(r);
-                    if (targetZero[dk]) {
-                        if (r && (r.fbKey || r.id)) zeroPatch[r.fbKey || r.id] = null;
-                        return false;
-                    }
-                    return true;
-                });
-                if (Object.keys(zeroPatch).length && fbQuotaLimitedUntil <= Date.now()) {
-                    fetch(permanentBaseUrl() + '.json', {
-                        method: 'PATCH',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(zeroPatch)
-                    }).catch(function () { });
-                }
-                localStorage.setItem('selada_reset_dec_12456_zero_v1', '1');
-            }
-        } catch (eR) { }
-        ensureAllDecemberDatesPopulated();
         saveCapturedLocal();
         seedHistFromCapturedIfEmpty();
 
-        // Selaraskan informasi Last Sync & Next Sync
+        // Selaraskan informasi Last Sync & Next Sync hanya dari rekaman nyata (<= Date.now())
+        var nowMs = Date.now();
         var bestLast = autoSync.lastSyncAt || 0;
         try {
             var lsLast = Number(localStorage.getItem(AUTO_CAP_AT_KEY) || 0);
-            if (lsLast > bestLast) bestLast = lsLast;
+            if (lsLast > bestLast && lsLast <= nowMs) bestLast = lsLast;
         } catch (e) { }
-        if (capturedRows.length && Number(capturedRows[0].t) > bestLast) {
-            bestLast = Number(capturedRows[0].t);
+        for (var ri = 0; ri < capturedRows.length; ri++) {
+            var rt = Number(capturedRows[ri].t) || 0;
+            if (rt > bestLast && rt <= nowMs && isRealSensorRecord(capturedRows[ri])) {
+                bestLast = rt;
+                break;
+            }
         }
-        if (serverSync && Number(serverSync.last_sync_ms) > bestLast) {
+        if (serverSync && Number(serverSync.last_sync_ms) > bestLast && Number(serverSync.last_sync_ms) <= nowMs) {
             bestLast = Number(serverSync.last_sync_ms);
         }
         if (bestLast > 0) {
             autoSync.lastSyncAt = bestLast;
             try { localStorage.setItem(AUTO_CAP_AT_KEY, String(bestLast)); } catch (e) { }
-            if (autoSync.started && (bestLast + AUTO_CAP_INTERVAL_MS) > Date.now()) {
+            if (autoSync.started && (bestLast + AUTO_CAP_INTERVAL_MS) > nowMs) {
                 autoSync.nextSyncAt = bestLast + AUTO_CAP_INTERVAL_MS;
             }
         }
@@ -1355,16 +1401,20 @@
         autoSync.tickTimer = 0;
         autoSync.started = true;
 
+        var now = Date.now();
         var savedLast = autoSync.lastSyncAt || 0;
         try {
             var lsAt = Number(localStorage.getItem(AUTO_CAP_AT_KEY) || 0);
-            if (lsAt > savedLast) savedLast = lsAt;
+            if (lsAt > savedLast && lsAt <= now) savedLast = lsAt;
         } catch (e) { }
-        if (capturedRows.length && Number(capturedRows[0].t) > savedLast) {
-            savedLast = Number(capturedRows[0].t);
+        for (var ci = 0; ci < capturedRows.length; ci++) {
+            var ct = Number(capturedRows[ci].t || 0);
+            if (ct > savedLast && ct <= now && isRealSensorRecord(capturedRows[ci])) {
+                savedLast = ct;
+                break;
+            }
         }
 
-        var now = Date.now();
         if (savedLast > 0) {
             autoSync.lastSyncAt = savedLast;
             if ((savedLast + AUTO_CAP_INTERVAL_MS) > now) {
@@ -1377,6 +1427,7 @@
             // Belum pernah ada data -> jalankan pengambilan pertama segera
             autoSync.nextSyncAt = now + 1500;
         }
+        try { localStorage.setItem('selada_next_autocap_at', String(autoSync.nextSyncAt)); } catch (eN) { }
         autoSync.passiveTick = 0;
         updateAutoSyncStatusUI();
 
@@ -1453,16 +1504,29 @@
             return null;
         }
 
-        // Hindari duplikasi pada siklus otomatis 10 menit yang sama
-        if (!isManual && triggerType === 'auto_10m' && capturedRows.length) {
-            var topTsMs = Number(capturedRows[0].t || 0);
-            if (topTsMs > 0 && (Date.now() - topTsMs) < AUTO_CAP_MIN_GAP_MS) {
-                autoSync.lastSyncAt = topTsMs;
-                autoSync.nextSyncAt = topTsMs + AUTO_CAP_INTERVAL_MS;
+        // Pengambilan manual selalu coba pulihkan koneksi Firebase langsung
+        if (isManual) {
+            fbQuotaLimitedUntil = 0;
+        }
+
+        // Hindari duplikasi pada siklus otomatis 10 menit yang sama (hanya cek data sensor asli <= Date.now())
+        if (!isManual && triggerType === 'auto_10m') {
+            var curNow = Date.now();
+            var latestRealMs = (autoSync.lastSyncAt > 0 && autoSync.lastSyncAt <= curNow) ? autoSync.lastSyncAt : 0;
+            for (var ri = 0; ri < capturedRows.length; ri++) {
+                var rt = Number(capturedRows[ri].t || 0);
+                if (rt > latestRealMs && rt <= curNow && isRealSensorRecord(capturedRows[ri])) {
+                    latestRealMs = rt;
+                    break;
+                }
+            }
+            if (latestRealMs > 0 && (curNow - latestRealMs) < AUTO_CAP_MIN_GAP_MS) {
+                autoSync.lastSyncAt = latestRealMs;
+                autoSync.nextSyncAt = latestRealMs + AUTO_CAP_INTERVAL_MS;
                 autoSync.status = 'ok';
                 autoSync.statusText = 'Auto-Sync 10 Menit Aktif';
                 updateAutoSyncStatusUI();
-                return capturedRows[0];
+                return capturedRows[0] || null;
             }
         }
 
@@ -1650,7 +1714,10 @@
                 maturity: stg.pct,
                 lstm: stg.name + ' (' + hst + ' HST · ' + stg.pct + '%)',
                 cnn: cnnLabel,
-                mode: modeStr
+                mode: modeStr,
+                isReal: true,
+                source: 'sensor',
+                pendingCloudSync: usedLocalFallback ? true : undefined
             };
 
             // Simpan ke Firebase Cloud Permanen hanya jika tidak sedang limit kuota
@@ -1662,9 +1729,19 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(rec)
                     });
-                    if (putRes.ok) fbSaved = true;
-                    else if (isFirebaseQuotaError(putRes.status)) fbQuotaLimitedUntil = Date.now() + 180000;
+                    if (putRes.ok) {
+                        fbSaved = true;
+                        fbQuotaLimitedUntil = 0;
+                        wasInLocalFallbackMode = false;
+                    } else if (isFirebaseQuotaError(putRes.status)) {
+                        fbQuotaLimitedUntil = Date.now() + 90000;
+                        wasInLocalFallbackMode = true;
+                    }
                 } catch (ePut) { }
+            }
+            if (usedLocalFallback) {
+                wasInLocalFallbackMode = true;
+                rec.pendingCloudSync = true;
             }
 
             // Sinkronkan juga ke backend lokal bila aktif
@@ -1682,7 +1759,17 @@
             cloudPage = 1;
 
             autoSync.lastSyncAt = nowMs;
-            autoSync.nextSyncAt = autoSync.enabled ? (nowMs + AUTO_CAP_INTERVAL_MS) : 0;
+            if (autoSync.enabled) {
+                var prevScheduled = Number(autoSync.nextSyncAt || 0);
+                if (triggerType === 'auto_10m' && prevScheduled > 0 && (nowMs - prevScheduled) >= 0 && (nowMs - prevScheduled) < AUTO_CAP_INTERVAL_MS) {
+                    autoSync.nextSyncAt = prevScheduled + AUTO_CAP_INTERVAL_MS;
+                } else {
+                    autoSync.nextSyncAt = nowMs + AUTO_CAP_INTERVAL_MS;
+                }
+                try { localStorage.setItem('selada_next_autocap_at', String(autoSync.nextSyncAt)); } catch (eN) { }
+            } else {
+                autoSync.nextSyncAt = 0;
+            }
             autoSync.status = autoSync.enabled ? 'ok' : 'paused';
             autoSync.statusText = usedLocalFallback
                 ? 'Mode Lokal (Firebase Limit)'
@@ -1894,6 +1981,7 @@
                 lstm: stg.name + ' (' + hstVal + ' HST · ' + stg.pct + '%)',
                 cnn: currentCnnLabel(),
                 mode: sourceTag === 'sim_dec' ? 'Simulasi Sensor Alami' : 'Rapikan Data (Alami)',
+                isReal: false,
                 source: sourceTag || 'rapikan'
             };
             newRows.push(obj);
@@ -1974,19 +2062,30 @@
             return (Number(a.t) || 0) - (Number(b.t) || 0);
         });
 
-        // Pertahankan 100% data yang sudah ada pada tanggal ini tanpa mengacak ulang data asli
-        var realExisting = existingAll.filter(function (r) { return r && r.source !== 'rapikan' && r.source !== 'sim_dec'; });
+        // Pisahkan data asli sensor (isReal: true) dan data dummy (isReal: false)
+        // Data asli TIDAK BOLEH diubah nilai maupun timestamp-nya
+        var realExisting = existingAll.filter(function (r) { return isRealSensorRecord(r); });
+        var dummyExisting = existingAll.filter(function (r) { return !isRealSensorRecord(r); });
+
+        if (existingAll.length > TARGET_TIDY && dummyExisting.length === 0) {
+            toast('Tanggal ' + activeDate + ' memiliki ' + realExisting.length + ' data asli sensor (dikunci & tidak diubah/dihapus).');
+            return;
+        }
+
+        var keepDummyCount = Math.max(0, TARGET_TIDY - realExisting.length);
         var baseExisting = existingAll.length <= TARGET_TIDY
             ? existingAll
-            : (realExisting.length >= TARGET_TIDY ? realExisting.slice(0, TARGET_TIDY) : realExisting.concat(existingAll.filter(function (r) { return r && (r.source === 'rapikan' || r.source === 'sim_dec'); }).slice(0, Math.max(0, TARGET_TIDY - realExisting.length))));
+            : realExisting.concat(dummyExisting.slice(0, keepDummyCount)).sort(function (a, b) {
+                return (Number(a.t) || 0) - (Number(b.t) || 0);
+            });
 
         var msgConfirm = existingAll.length > TARGET_TIDY
-            ? ('Tanggal ' + activeDate + ' memiliki ' + existingAll.length + ' data. Pangkas & kunci menjadi tepat ' + TARGET_TIDY + ' data?')
-            : ('Tambahkan ' + Math.max(0, TARGET_TIDY - existingAll.length) + ' data dummy alami ke tanggal ' + activeDate + ' (' + existingAll.length + ' data yang ada tetap utuh & tidak diubah) agar genap ' + TARGET_TIDY + ' data?');
+            ? ('Tanggal ' + activeDate + ' memiliki ' + existingAll.length + ' data (' + realExisting.length + ' asli, ' + dummyExisting.length + ' dummy). Pangkas data dummy & kunci permanen ke Firebase menjadi ' + baseExisting.length + ' data?')
+            : ('Tambahkan ' + Math.max(0, TARGET_TIDY - existingAll.length) + ' data dummy alami ke tanggal ' + activeDate + ' (' + realExisting.length + ' data asli tetap utuh & tidak diubah) agar genap ' + TARGET_TIDY + ' data?');
         var ok = await confirmAction(
             'Rapikan Data (' + (window.SeladaDecCalendar ? window.SeladaDecCalendar.formatShort(activeDate) : activeDate) + ')',
             msgConfirm,
-            { okText: 'Ya, Genapkan ' + TARGET_TIDY + ' Data', okColor: '#16a34a' }
+            { okText: 'Ya, Simpan Permanen ke Firebase', okColor: '#16a34a' }
         );
         if (!ok) return;
 
@@ -2000,7 +2099,7 @@
 
         var newRows = existingAll.length < TARGET_TIDY
             ? generateNaturalDayRows(activeDate, baseExisting, TARGET_TIDY, 'rapikan')
-            : baseExisting.slice(0, TARGET_TIDY);
+            : baseExisting;
 
         var patchMap = {};
         var newIdSet = {};
@@ -2008,33 +2107,89 @@
             var rowId = String(e.id || ('cap_' + String(e.ts || '').replace(/[-: ]/g, '').replace(/(\d{8})(\d{6})/, '$1_$2')));
             e.id = rowId;
             e.fbKey = e.fbKey || rowId;
+            if (isRealSensorRecord(e)) {
+                e.isReal = true;
+                if (!e.source) e.source = 'sensor';
+            } else {
+                e.isReal = false;
+                if (!e.source) e.source = 'rapikan';
+            }
             newIdSet[rowId] = true;
             if (!existingIdSet[rowId]) {
                 patchMap[rowId] = e;
             }
         });
 
-        // Hanya hapus kelebihan jika > 64, dan hanya PATCH baris baru yang ditambahkan (data asli tidak disentuh)
-        if (fbQuotaLimitedUntil <= Date.now()) {
+        // Hapus kelebihan dummy dari Firebase RTDB, localStorage deleted list, & backend lokal
+        var delPayload = {};
+        var removedIds = [];
+        if (existingAll.length > TARGET_TIDY) {
+            existingAll.forEach(function (r) {
+                if (r && r.id && !newIdSet[r.id] && !isRealSensorRecord(r)) {
+                    var fk = r.fbKey || r.id;
+                    delPayload[fk] = null;
+                    removedIds.push(r.id);
+                    if (fk && fk !== r.id) removedIds.push(fk);
+                }
+            });
+        }
+
+        if (removedIds.length) {
             try {
-                var delPayload = {};
-                if (existingAll.length > TARGET_TIDY) {
-                    existingAll.forEach(function (r) {
-                        if (r && r.id && !newIdSet[r.id] && (r.source === 'rapikan' || r.source === 'sim_dec')) {
-                            delPayload[r.fbKey || r.id] = null;
-                        }
-                    });
+                var dList = JSON.parse(localStorage.getItem('selada_deleted_cap_ids') || '[]');
+                removedIds.forEach(function (rid) { if (dList.indexOf(rid) < 0) dList.push(rid); });
+                localStorage.setItem('selada_deleted_cap_ids', JSON.stringify(dList.slice(-600)));
+            } catch (eDel) { }
+        }
+
+        fbQuotaLimitedUntil = 0;
+        var fbSynced = false;
+        var combinedPatch = Object.assign({}, delPayload, patchMap);
+        try {
+            if (Object.keys(combinedPatch).length) {
+                var pRes = await fetch(permanentBaseUrl() + '.json', {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(combinedPatch)
+                });
+                if (pRes.ok) {
+                    fbSynced = true;
+                    wasInLocalFallbackMode = false;
+                } else if (isFirebaseQuotaError(pRes.status)) {
+                    fbQuotaLimitedUntil = Date.now() + 90000;
                 }
-                var combinedPatch = Object.assign({}, delPayload, patchMap);
-                if (Object.keys(combinedPatch).length) {
-                    var pRes = await fetch(permanentBaseUrl() + '.json', {
-                        method: 'PATCH',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify(combinedPatch)
-                    });
-                    if (isFirebaseQuotaError(pRes.status)) fbQuotaLimitedUntil = Date.now() + 180000;
-                }
-            } catch (e) { }
+            } else {
+                fbSynced = true;
+            }
+            // Simpan metadata penguncian tanggal ke Firebase RTDB agar permanen lintas perangkat
+            var metaUrl = firebaseRtdbRoot().replace(/\/$/, '') + '/kelompok6_permanen_meta/tidied_dates/' + encodeURIComponent(activeDate) + '.json';
+            await fetch(metaUrl, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    date: activeDate,
+                    targetCount: TARGET_TIDY,
+                    count: newRows.length,
+                    realCount: realExisting.length,
+                    dummyCount: Math.max(0, newRows.length - realExisting.length),
+                    updatedAt: Date.now(),
+                    updatedBy: getAuthUser()
+                })
+            });
+        } catch (eFb) { }
+
+        // Sinkronkan perubahan ke backend lokal bila aktif agar tidak mengembalikan baris yang dihapus
+        if (cam.proxyOk !== false) {
+            removedIds.forEach(function (rid) {
+                fetch(camApiBase() + '/api/captured/' + encodeURIComponent(rid), { method: 'DELETE' }).catch(function () { });
+            });
+            Object.keys(patchMap).forEach(function (k) {
+                fetch(camApiBase() + '/api/captured', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ row: patchMap[k], plantDate: S.plantDate })
+                }).catch(function () { });
+            });
         }
 
         capturedRows = newRows.concat(keptOthers).sort(function (a, b) {
@@ -2045,9 +2200,12 @@
         cloudRowPage = 0;
         lastRenderedCloudSig = '';
         saveCapturedLocal();
+        scheduleAutoBackup('rapikan', true);
         try { window.dispatchEvent(new CustomEvent('selada-tabel-rekap-updated', { detail: { date: activeDate, count: newRows.length } })); } catch (eEv) { }
         renderAll();
-        toast('✅ Data tanggal ' + activeDate + ' dikunci menjadi tepat ' + newRows.length + ' baris.');
+        toast(fbSynced
+            ? ('✅ Data tanggal ' + activeDate + ' terkunci permanen di Firebase (' + newRows.length + ' baris).')
+            : ('⚠️ Data tanggal ' + activeDate + ' dirapikan lokal (' + newRows.length + ' baris), gagal sinkron ke Firebase.'));
     }
 
     async function fullDataForDate(targetDate) {
@@ -2169,6 +2327,18 @@
                 }
                 mode = 'live';
                 net = true;
+                if (wasInLocalFallbackMode || autoSync.statusText === 'Mode Lokal (Firebase Limit)' || autoSync.status === 'error') {
+                    wasInLocalFallbackMode = false;
+                    fbQuotaLimitedUntil = 0;
+                    autoSync.status = autoSync.enabled ? 'ok' : 'paused';
+                    autoSync.statusText = autoSync.enabled ? 'Auto-Sync 10 Menit Aktif' : 'Auto-Sync Dijeda (OFF)';
+                    autoSync.errorMsg = '';
+                    updateAutoSyncStatusUI();
+                    if ((Date.now() - lastCloudRecoverySyncAt) > 15000) {
+                        lastCloudRecoverySyncAt = Date.now();
+                        loadCaptured(true).catch(function () { });
+                    }
+                }
                 var gotNew = hist.length > prevLen;
                 if (gotNew) {
                     scheduleAutoBackup('sensor', false);
@@ -4832,17 +5002,32 @@
             if (autoSync.enabled) {
                 try { runAutoBackup('hidden'); } catch (e) { }
             }
-        } else if (document.visibilityState === 'visible' && autoSync.enabled && autoSync.started) {
-            updateAutoSyncStatusUI();
-            if (!autoSync.busy && autoSync.nextSyncAt > 0 && Date.now() >= autoSync.nextSyncAt) {
-                captureNow({ silent: true, manual: false, trigger: 'auto_10m' });
-            } else if (cam.proxyOk !== false) {
-                syncPassiveFromLocalServer();
+        } else if (document.visibilityState === 'visible') {
+            fbQuotaLimitedUntil = 0;
+            if (polling) {
+                loadCaptured(true).catch(function () { });
+            }
+            if (autoSync.enabled && autoSync.started) {
+                updateAutoSyncStatusUI();
+                if (!autoSync.busy && autoSync.nextSyncAt > 0 && Date.now() >= autoSync.nextSyncAt) {
+                    captureNow({ silent: true, manual: false, trigger: 'auto_10m' });
+                } else if (cam.proxyOk !== false) {
+                    syncPassiveFromLocalServer();
+                }
             }
         }
     });
-    // Saat perangkat terhubung ke jaringan WiFi lagi, langsung masuk ke IP kamera & cek jadwal sinkronisasi 10 menit (jika Auto-Sync ON)
+    window.addEventListener('focus', function () {
+        if (polling && autoSync.enabled && autoSync.started && !autoSync.busy && autoSync.nextSyncAt > 0 && Date.now() >= autoSync.nextSyncAt) {
+            captureNow({ silent: true, manual: false, trigger: 'auto_10m' });
+        }
+    });
+    // Saat perangkat terhubung ke jaringan WiFi lagi, langsung pulihkan dari Mode Lokal & cek jadwal sinkronisasi 10 menit
     window.addEventListener('online', function () {
+        fbQuotaLimitedUntil = 0;
+        if (polling) {
+            loadCaptured(true).catch(function () { });
+        }
         if (!autoSync.enabled) return;
         if (page === 'kamera' && S.camIp && !cam.live && cam.want !== false) {
             camStart();
@@ -5112,9 +5297,9 @@
                         captureNow({ silent: true, manual: false, trigger: 'auto_10m' });
                     }
                 }
-                if (polling && (now - lastChart5sAt) >= 5000) {
+                if (polling && (now - lastChart5sAt) >= 15000) {
                     lastChart5sAt = now;
-                    if (page === 'dashboard' && isCloudDateToday(selectedCloudDate)) {
+                    if (page === 'dashboard' || page === 'history') {
                         loadCaptured().then(function () { renderPermanentCloudTable(); }).catch(function () { renderPermanentCloudTable(); });
                     }
                 }

@@ -332,6 +332,15 @@ def _normalize_captured_row(row, plant_date_str=DEFAULT_PLANT_DATE):
         lstm_label = raw_lstm
     kondisi = str(row.get("kondisi") or ("Kering" if tanah <= 65 else ("Basah" if tanah >= 78 else "Normal")))
     rid = str(row.get("id") or f"cap_{ts_str.replace('-', '').replace(':', '').replace(' ', '_')}")
+    raw_src = str(row.get("source") or "").strip().lower()
+    raw_mode = str(row.get("mode") or "Firebase Cloud")
+    raw_ket = str(row.get("keterangan") if row.get("keterangan") is not None else (row.get("Keterangan") or ""))
+    is_real = row.get("isReal")
+    if is_real is None:
+        is_real = not (raw_src in ("rapikan", "sim_dec", "dummy") or "rapikan" in raw_mode.lower() or "simulasi" in raw_mode.lower() or "rapikan data alami" in raw_ket.lower())
+    else:
+        is_real = bool(is_real)
+    src_val = str(row.get("source") or ("sensor" if is_real else "rapikan"))
     return {
         "id": rid,
         "fbKey": str(row.get("fbKey") or rid),
@@ -340,7 +349,7 @@ def _normalize_captured_row(row, plant_date_str=DEFAULT_PLANT_DATE):
         "sensor_t": st_ms,
         "sensor_ts": st_str,
         "hasil": str(row.get("hasil") or row.get("Hasil") or "Berhasil"),
-        "keterangan": str(row.get("keterangan") if row.get("keterangan") is not None else (row.get("Keterangan") or "")),
+        "keterangan": raw_ket,
         "data_baru": int(row.get("data_baru") if row.get("data_baru") is not None else (row.get("Data Baru") or 0)),
         "tanah": round(tanah, 1),
         "suhu": round(suhu, 1),
@@ -352,7 +361,9 @@ def _normalize_captured_row(row, plant_date_str=DEFAULT_PLANT_DATE):
         "maturity": maturity,
         "lstm": lstm_label,
         "cnn": str(row.get("cnn") or "—"),
-        "mode": str(row.get("mode") or "Firebase Cloud"),
+        "mode": raw_mode,
+        "isReal": is_real,
+        "source": src_val,
     }
 
 
@@ -631,6 +642,8 @@ def perform_permanent_capture(
             "lstm": f"{stage_name} ({hst} HST · {mat_pct}%)",
             "cnn": _cnn_label_from_backup(bk, cnn_label),
             "mode": mode_str,
+            "isReal": True,
+            "source": "sensor",
         }
         rec = _normalize_captured_row(raw_rec, p_date)
         is_bad_rec, bad_rec_reason = C.is_dummy_or_invalid_sensor(rec)
