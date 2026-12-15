@@ -1,8 +1,6 @@
 """Metrik evaluasi (port dari js/ml/prep.js: regression, perParam, overall, classification)."""
 import math
 
-import numpy as np
-
 from utils.preprocessing import FEATURES
 
 
@@ -12,20 +10,22 @@ def _fin(x):
 
 
 def regression(yt, yp):
-    yt, yp = np.asarray(yt, dtype=float), np.asarray(yp, dtype=float)
-    n = yt.size
+    yt_f = [float(v) for v in yt]
+    yp_f = [float(v) for v in yp]
+    n = len(yt_f)
     if not n:
         return {"mae": None, "mse": None, "rmse": None, "r2": None, "n": 0}
-    d = yt - yp
-    mse = float(np.mean(d * d))
-    sst = float(np.sum((yt - yt.mean()) ** 2))
-    r2 = _fin(1 - float(np.sum(d * d)) / sst) if (yt.max() - yt.min()) > 1e-9 and sst > 0 else None
-    return {"mae": _fin(np.mean(np.abs(d))), "mse": _fin(mse), "rmse": _fin(math.sqrt(mse)), "r2": r2, "n": int(n)}
+    d = [a - b for a, b in zip(yt_f, yp_f)]
+    sse = sum(x * x for x in d)
+    mse = sse / n
+    mean_y = sum(yt_f) / n
+    sst = sum((y - mean_y) ** 2 for y in yt_f)
+    r2 = _fin(1.0 - sse / sst) if (max(yt_f) - min(yt_f)) > 1e-9 and sst > 0 else None
+    return {"mae": _fin(sum(abs(x) for x in d) / n), "mse": _fin(mse), "rmse": _fin(math.sqrt(mse)), "r2": r2, "n": n}
 
 
 def per_param(yt, yp):
-    yt, yp = np.asarray(yt, dtype=float), np.asarray(yp, dtype=float)
-    return {p: regression(yt[:, c], yp[:, c]) for c, p in enumerate(FEATURES)}
+    return {p: regression([r[c] for r in yt], [r[c] for r in yp]) for c, p in enumerate(FEATURES)}
 
 
 def overall(per):

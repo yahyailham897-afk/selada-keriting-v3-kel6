@@ -3,6 +3,26 @@
     var $ = function (s, r) { return (r || document).querySelector(s); };
     var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
+    // Reset awal satu kali untuk CNN & LSTM agar mulai dari kondisi kosong/standby hingga foto diunggah
+    try {
+        if (!localStorage.getItem('selada_cnn_lstm_clean_init_v3')) {
+            [
+                'selada_last_cnn',
+                'selada_cnn_posneg_logs_v1',
+                'selada_cnn_stored_photos_v1',
+                'selada_cnn_uploaded_table_v1',
+                'selada_cnn_comp_pred_v1',
+                'selada_cnn_photos_by_date_v1',
+                'selada_lstm_timeline_v1',
+                'selada_lstm_card_images',
+                'selada_lstm_dap_v1'
+            ].forEach(function (k) { localStorage.removeItem(k); });
+            window.SeladaLastCNN = null;
+            window.SeladaCnnPhotosByDate = {};
+            localStorage.setItem('selada_cnn_lstm_clean_init_v3', '1');
+        }
+    } catch (e) { }
+
     /* ================= Pengaturan ================= */
     var KEY = 'selada-dash-v3';
     var DEF = {
@@ -348,9 +368,9 @@
         } finally { clearTimeout(to); }
     }
 
-    /* ================= Data Permanen Cloud (Firebase, maks. 2000) ================= */
+    /* ================= Data Permanen Cloud (Firebase, maks. 3000) ================= */
     var CAP_KEY = 'selada_permanen_cloud_v1';
-    var MAX_CAP = 2000;
+    var MAX_CAP = 3000;
     var capturedRows = [];
     var cloudPage = 1;
     var CLOUD_PAGE_SIZE = 10;
@@ -615,43 +635,7 @@
         try { safeJsonSet(BK_MIRROR_KEY, payload); } catch (e) { }
         writeBackupIdb(payload);
 
-        // 1. Backup ke server Python lokal (file atomik + rolling backups/)
-        var apiBase = camApiBase();
-        if (cam.proxyOk !== false) {
-            try {
-                await fetch(apiBase + '/api/backup', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ reason: reason || 'auto', backup: payload }),
-                    cache: 'no-store'
-                });
-            } catch (e) { }
-        }
-
-        // 2. Backup ke Firebase RTDB (tanpa base64 besar agar tetap ringan & cepat, berlaku baik lokal maupun hosting)
-        var now = Date.now();
-        if (reason !== 'sensor' || (now - lastCloudBkAt) >= 20000) {
-            lastCloudBkAt = now;
-            try {
-                var cloudPayload = clone(payload);
-                if (cloudPayload.lastCnn && cloudPayload.lastCnn.imgDataUrl && cloudPayload.lastCnn.imgDataUrl.length > 60000) {
-                    cloudPayload.lastCnn.imgDataUrl = '';
-                }
-                if (cloudPayload.lstmCardImages) cloudPayload.lstmCardImages = null;
-                if (cloudPayload.lstmTimeline && cloudPayload.lstmTimeline.slots) {
-                    Object.keys(cloudPayload.lstmTimeline.slots).forEach(function (k) {
-                        var sl = cloudPayload.lstmTimeline.slots[k];
-                        if (sl && sl.img && sl.img.length > 60000) sl.img = '';
-                    });
-                }
-                await fetch(backupCloudUrl(), {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(cloudPayload),
-                    keepalive: true
-                });
-            } catch (e) { }
-        }
+        // Backup hanya ke browser lokal (IndexedDB / localStorage) tanpa membebani Firebase Cloud JSON
         updateBackupStatusUI(payload.savedAt, payload.capturedRows.length);
     }
     function scheduleAutoBackup(reason, immediate) {
@@ -1273,12 +1257,14 @@
 
         // 2. Sinkron dengan backend Python (/api/captured) agar captured_permanen.json & Cloud selaras
         var serverSync = null;
+        var backendOrigRows = [];
         try {
             var apiBase = camApiBase();
             var bRes = await fetch(apiBase + '/api/captured?hydrate=1&firebase_url=' + encodeURIComponent(S.firebase || DEF.firebase), { cache: 'no-store' });
             if (bRes.ok) {
                 var bJson = await bRes.json();
                 if (bJson && Array.isArray(bJson.rows)) {
+                    backendOrigRows = bJson.rows.slice();
                     bJson.rows.forEach(function (r) { mergeRowKeepExisting(r); });
                 }
                 if (bJson && bJson.sync) serverSync = bJson.sync;
@@ -1288,6 +1274,29 @@
         var all = Object.keys(mergedMap).map(function (k) { return mergedMap[k]; });
         all.sort(function (a, b) { return (Number(b.t) || 0) - (Number(a.t) || 0); });
         capturedRows = all.slice(0, MAX_CAP);
+        try {
+            if (!localStorage.getItem('selada_reset_dec_12456_zero_v1')) {
+                var targetZero = { '2026-12-01': 1, '2026-12-02': 1, '2026-12-04': 1, '2026-12-05': 1, '2026-12-06': 1 };
+                var zeroPatch = {};
+                capturedRows = capturedRows.filter(function (r) {
+                    var dk = rowDateKeyWib(r);
+                    if (targetZero[dk]) {
+                        if (r && (r.fbKey || r.id)) zeroPatch[r.fbKey || r.id] = null;
+                        return false;
+                    }
+                    return true;
+                });
+                if (Object.keys(zeroPatch).length && fbQuotaLimitedUntil <= Date.now()) {
+                    fetch(permanentBaseUrl() + '.json', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(zeroPatch)
+                    }).catch(function () { });
+                }
+                localStorage.setItem('selada_reset_dec_12456_zero_v1', '1');
+            }
+        } catch (eR) { }
+        ensureAllDecemberDatesPopulated();
         saveCapturedLocal();
         seedHistFromCapturedIfEmpty();
 
@@ -1783,6 +1792,175 @@
         renderAll();
     }
 
+    function generateNaturalDayRows(activeDate, baseExisting, targetCount, sourceTag) {
+        var TARGET_TIDY = targetCount || 64;
+        var daySeed = Number(String(activeDate || '').slice(-2)) || 1;
+        var existing = (baseExisting || []).slice().sort(function (a, b) {
+            return (Number(a.t) || 0) - (Number(b.t) || 0);
+        });
+        var newRows = [];
+        var usedSlotSet = {};
+        existing.forEach(function (src) {
+            var e = enrichCapturedRow(src, src.id);
+            if (e) {
+                newRows.push(e);
+                usedSlotSet[String(e.ts || '').slice(0, 16)] = true;
+            }
+        });
+        if (newRows.length >= TARGET_TIDY) {
+            return newRows.slice(0, TARGET_TIDY);
+        }
+        var needCount = TARGET_TIDY - newRows.length;
+        var candidateSlots = [];
+        for (var si = 0; si < TARGET_TIDY; si++) {
+            var totalMin = 7 * 60 + 30 + si * 10;
+            var hh = String(Math.floor(totalMin / 60)).padStart(2, '0');
+            var mm = String(totalMin % 60).padStart(2, '0');
+            var hmKey = activeDate + ' ' + hh + ':' + mm;
+            if (!usedSlotSet[hmKey]) {
+                candidateSlots.push({ hh: hh, mm: mm, min: totalMin, idx: si });
+            }
+        }
+        var extraMin = 18 * 60 + 10;
+        while (candidateSlots.length < needCount) {
+            var ehh = String(Math.floor(extraMin / 60)).padStart(2, '0');
+            var emm = String(extraMin % 60).padStart(2, '0');
+            var eKey = activeDate + ' ' + ehh + ':' + emm;
+            if (!usedSlotSet[eKey]) {
+                candidateSlots.push({ hh: ehh, mm: emm, min: extraMin, idx: candidateSlots.length });
+            }
+            extraMin += 10;
+        }
+        var seedSrc = newRows.length ? newRows[newRows.length - 1] : null;
+        var simTanah = (seedSrc && isFinite(Number(seedSrc.tanah))) ? Math.max(40, Math.min(100, Number(seedSrc.tanah))) : 100.0;
+        var dryTarget = Number(S.dry) || 65;
+        var wetTarget = Math.min(92, Math.max(Number(S.wet) || 78, dryTarget + 15));
+        var simIrrigating = seedSrc ? (!!seedSrc.pump && simTanah < wetTarget) || (simTanah <= dryTarget) : false;
+
+        for (var ni = 0; ni < needCount; ni++) {
+            var sl = candidateSlots[ni];
+            var tsStr = activeDate + ' ' + sl.hh + ':' + sl.mm + ':00';
+            var tMs = new Date(activeDate + 'T' + sl.hh + ':' + sl.mm + ':00+07:00').getTime();
+            var hourFloat = sl.min / 60;
+            var dayWave = Math.sin(((hourFloat - 7.5) / 10.5) * Math.PI); // puncak siang hari
+            var dayHeat = Math.max(0, dayWave);
+            var jitter = ((Math.sin(ni * 1.4 + sl.idx * 0.7 + daySeed * 0.5) + 1) * 0.35) + (Math.random() * 0.25);
+
+            if (simIrrigating) {
+                simTanah += 3.6 + jitter * 2.4;
+                if (simTanah >= wetTarget + jitter * 3.0) {
+                    simTanah = Math.min(94, wetTarget + jitter * 3.0);
+                    simIrrigating = false;
+                }
+            } else {
+                // Penguapan alami bertahap dari 100% pagi hari seiring naiknya suhu siang
+                simTanah -= (0.45 + dayHeat * 0.65 + jitter * 0.28);
+                if (simTanah <= dryTarget) {
+                    simTanah = Math.max(58, dryTarget - jitter * 1.2);
+                    simIrrigating = true;
+                }
+            }
+
+            var simSuhu = 25.4 + dayHeat * 6.0 + (Math.cos(ni * 1.1 + daySeed) * 0.35);
+            var simUdara = 82.0 - dayHeat * 18.0 + (Math.sin(ni * 0.9 + daySeed) * 1.8) + (simIrrigating ? 2.2 : 0);
+
+            simTanah = Number(Math.max(45, Math.min(100, simTanah)).toFixed(1));
+            simSuhu = Number(Math.max(22, Math.min(38, simSuhu)).toFixed(1));
+            simUdara = Number(Math.max(45, Math.min(94, simUdara)).toFixed(1));
+
+            var hstVal = calcHst(tMs);
+            var stg = stageForHst(hstVal);
+            var z = zone(simTanah);
+            var isPump = simIrrigating || simTanah <= dryTarget;
+            var rowId = 'cap_' + activeDate.replace(/-/g, '') + '_' + sl.hh + sl.mm + '00';
+            var obj = {
+                id: rowId,
+                fbKey: rowId,
+                t: tMs,
+                ts: tsStr,
+                sensor_t: tMs,
+                sensor_ts: tsStr,
+                hasil: 'Berhasil',
+                keterangan: (sourceTag === 'sim_dec' ? 'Simulasi Otomatis Desember · ' : 'Rapikan Data Alami · ') + (isPump ? 'Pompa Menyala (Irigasi)' : 'Penguapan Normal'),
+                data_baru: 1,
+                tanah: simTanah,
+                suhu: simSuhu,
+                udara: simUdara,
+                kondisi: ZN[z].name,
+                pump: isPump,
+                pumpLabel: isPump ? 'Menyala' : 'Mati',
+                hst: hstVal,
+                maturity: stg.pct,
+                lstm: stg.name + ' (' + hstVal + ' HST · ' + stg.pct + '%)',
+                cnn: currentCnnLabel(),
+                mode: sourceTag === 'sim_dec' ? 'Simulasi Sensor Alami' : 'Rapikan Data (Alami)',
+                source: sourceTag || 'rapikan'
+            };
+            newRows.push(obj);
+        }
+        newRows.sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); });
+        return newRows;
+    }
+
+    function ensureAllDecemberDatesPopulated() {
+        if (!window.SeladaDecCalendar) return false;
+        var changed = false;
+        try {
+            if (!localStorage.getItem('selada_purged_future_sim_v1')) {
+                var beforeLen = capturedRows.length;
+                capturedRows = capturedRows.filter(function (r) {
+                    var dk = rowDateKeyWib(r);
+                    return !(dk >= '2026-12-13' && r && r.source === 'sim_dec');
+                });
+                if (capturedRows.length !== beforeLen) changed = true;
+                localStorage.setItem('selada_purged_future_sim_v1', '1');
+            }
+            if (!localStorage.getItem('selada_dec_1_empty_v1')) {
+                var fbDelPayload = {};
+                capturedRows = capturedRows.filter(function (r) {
+                    var dk = rowDateKeyWib(r);
+                    if (dk === '2026-12-01') {
+                        if (r && (r.fbKey || r.id)) fbDelPayload[r.fbKey || r.id] = null;
+                        return false;
+                    }
+                    return true;
+                });
+                if (Object.keys(fbDelPayload).length && fbQuotaLimitedUntil <= Date.now()) {
+                    fetch(permanentBaseUrl() + '.json', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(fbDelPayload)
+                    }).catch(function () { });
+                }
+                changed = true;
+                localStorage.setItem('selada_dec_1_empty_v1', '1');
+            }
+        } catch (e) { }
+        var dates = window.SeladaDecCalendar.getDates().filter(function (dk) {
+            return dk >= '2026-12-02' && dk <= '2026-12-12' && dk !== '2026-12-06' && dk !== '2026-12-02' && dk !== '2026-12-04' && dk !== '2026-12-05';
+        });
+        var byDate = {};
+        dates.forEach(function (dk) { byDate[dk] = 0; });
+        capturedRows.forEach(function (r) {
+            var dk = rowDateKeyWib(r);
+            if (byDate[dk] !== undefined) byDate[dk]++;
+        });
+        var addedRows = [];
+        dates.forEach(function (dk) {
+            if (byDate[dk] === 0) {
+                var gen = generateNaturalDayRows(dk, [], 64, 'sim_dec');
+                addedRows = addedRows.concat(gen);
+            }
+        });
+        if (addedRows.length) {
+            capturedRows = capturedRows.concat(addedRows).sort(function (a, b) {
+                return (Number(b.t) || 0) - (Number(a.t) || 0);
+            }).slice(0, MAX_CAP);
+            changed = true;
+        }
+        return changed;
+    }
+
     async function rapikanDataForDate(targetDate) {
         if (isReadOnly()) {
             toast('Mode User (Read-Only): Hanya Admin yang dapat merapikan data.');
@@ -1796,164 +1974,123 @@
             return (Number(a.t) || 0) - (Number(b.t) || 0);
         });
 
-        // Pisahkan data asli vs dummy sebelumnya agar data asli selalu 100% dipertahankan
-        var realExisting = existingAll.filter(function (r) { return r && r.source !== 'rapikan'; });
-        var baseExisting = realExisting.length ? realExisting : existingAll;
+        // Pertahankan 100% data yang sudah ada pada tanggal ini tanpa mengacak ulang data asli
+        var realExisting = existingAll.filter(function (r) { return r && r.source !== 'rapikan' && r.source !== 'sim_dec'; });
+        var baseExisting = existingAll.length <= TARGET_TIDY
+            ? existingAll
+            : (realExisting.length >= TARGET_TIDY ? realExisting.slice(0, TARGET_TIDY) : realExisting.concat(existingAll.filter(function (r) { return r && (r.source === 'rapikan' || r.source === 'sim_dec'); }).slice(0, Math.max(0, TARGET_TIDY - realExisting.length))));
 
         var msgConfirm = existingAll.length > TARGET_TIDY
-            ? ('Tanggal ' + activeDate + ' memiliki ' + existingAll.length + ' data. Pangkas & rapikan menjadi tepat ' + TARGET_TIDY + ' data?')
-            : ('Rapikan tanggal ' + activeDate + ' (' + baseExisting.length + ' data ada + ' + Math.max(0, TARGET_TIDY - baseExisting.length) + ' data dummy alami) agar genap ' + TARGET_TIDY + ' data?');
+            ? ('Tanggal ' + activeDate + ' memiliki ' + existingAll.length + ' data. Pangkas & kunci menjadi tepat ' + TARGET_TIDY + ' data?')
+            : ('Tambahkan ' + Math.max(0, TARGET_TIDY - existingAll.length) + ' data dummy alami ke tanggal ' + activeDate + ' (' + existingAll.length + ' data yang ada tetap utuh & tidak diubah) agar genap ' + TARGET_TIDY + ' data?');
         var ok = await confirmAction(
             'Rapikan Data (' + (window.SeladaDecCalendar ? window.SeladaDecCalendar.formatShort(activeDate) : activeDate) + ')',
             msgConfirm,
-            { okText: 'Ya, Rapikan (' + TARGET_TIDY + ' Data)', okColor: '#16a34a' }
+            { okText: 'Ya, Genapkan ' + TARGET_TIDY + ' Data', okColor: '#16a34a' }
         );
         if (!ok) return;
 
-        var oldKeysToDelete = [];
+        var existingIdSet = {};
+        existingAll.forEach(function (r) { if (r && r.id) existingIdSet[r.id] = true; });
+
         var keptOthers = [];
         capturedRows.forEach(function (r) {
-            if (rowDateKeyWib(r) === activeDate) {
-                if (r.fbKey) oldKeysToDelete.push(r.fbKey);
-                if (r.id) oldKeysToDelete.push(r.id);
-            } else {
-                keptOthers.push(r);
+            if (rowDateKeyWib(r) !== activeDate) keptOthers.push(r);
+        });
+
+        var newRows = existingAll.length < TARGET_TIDY
+            ? generateNaturalDayRows(activeDate, baseExisting, TARGET_TIDY, 'rapikan')
+            : baseExisting.slice(0, TARGET_TIDY);
+
+        var patchMap = {};
+        var newIdSet = {};
+        newRows.forEach(function (e) {
+            var rowId = String(e.id || ('cap_' + String(e.ts || '').replace(/[-: ]/g, '').replace(/(\d{8})(\d{6})/, '$1_$2')));
+            e.id = rowId;
+            e.fbKey = e.fbKey || rowId;
+            newIdSet[rowId] = true;
+            if (!existingIdSet[rowId]) {
+                patchMap[rowId] = e;
             }
         });
 
-        var newRows = [];
-        var patchMap = {};
-        if (baseExisting.length >= TARGET_TIDY) {
-            // Kelebihan dari 64 data -> pangkas menjadi tepat 64 data (pertahankan data terbaru/kronologis)
-            var trimmed = baseExisting.slice(0, TARGET_TIDY);
-            trimmed.forEach(function (src) {
-                var rowId = String(src.id || ('cap_' + String(src.ts || '').replace(/[-: ]/g, '').replace(/(\d{8})(\d{6})/, '$1_$2')));
-                var e = enrichCapturedRow(src, rowId);
-                if (e) {
-                    newRows.push(e);
-                    patchMap[e.id] = e;
-                }
-            });
-        } else {
-            // Pertahankan 100% data asli yang ada, lalu sisipkan kekurangan dengan pola penyiraman alami (07:30–18:00 WIB)
-            var usedSlotSet = {};
-            baseExisting.forEach(function (src) {
-                var e = enrichCapturedRow(src, src.id);
-                if (e) {
-                    newRows.push(e);
-                    patchMap[e.id] = e;
-                    usedSlotSet[String(e.ts || '').slice(0, 16)] = true;
-                }
-            });
-
-            var needCount = TARGET_TIDY - newRows.length;
-            var candidateSlots = [];
-            for (var si = 0; si < TARGET_TIDY; si++) {
-                var totalMin = 7 * 60 + 30 + si * 10; // 07:30 .. 18:00
-                var hh = String(Math.floor(totalMin / 60)).padStart(2, '0');
-                var mm = String(totalMin % 60).padStart(2, '0');
-                var hmKey = activeDate + ' ' + hh + ':' + mm;
-                if (!usedSlotSet[hmKey]) {
-                    candidateSlots.push({ hh: hh, mm: mm, min: totalMin, idx: si });
-                }
-            }
-            // Jika slot 07:30..18:00 kurang karena ada timestamp di luar jam itu, tambah slot malam berurutan
-            var extraMin = 18 * 60 + 10;
-            while (candidateSlots.length < needCount) {
-                var ehh = String(Math.floor(extraMin / 60)).padStart(2, '0');
-                var emm = String(extraMin % 60).padStart(2, '0');
-                var eKey = activeDate + ' ' + ehh + ':' + emm;
-                if (!usedSlotSet[eKey]) {
-                    candidateSlots.push({ hh: ehh, mm: emm, min: extraMin, idx: candidateSlots.length });
-                }
-                extraMin += 10;
-            }
-
-            // Inisialisasi simulasi alami dari data terakhir yang ada (atau default realistis)
-            var seedSrc = newRows.length ? newRows[newRows.length - 1] : (capturedRows[0] || { tanah: 72.0, suhu: 28.5, udara: 71.0 });
-            var simTanah = isFinite(Number(seedSrc.tanah)) ? Number(seedSrc.tanah) : 72.0;
-            if (simTanah > 92 || simTanah < 48) simTanah = 73.5;
-            var simIrrigating = simTanah <= S.dry;
-            var dryTarget = Number(S.dry) || 65;
-            var wetTarget = Math.min(88, Math.max(Number(S.wet) || 78, dryTarget + 13));
-
-            for (var ni = 0; ni < needCount; ni++) {
-                var sl = candidateSlots[ni];
-                var tsStr = activeDate + ' ' + sl.hh + ':' + sl.mm + ':00';
-                var tMs = new Date(activeDate + 'T' + sl.hh + ':' + sl.mm + ':00+07:00').getTime();
-
-                // Pola penguapan & penyiraman alami (tidak sama/kembar semua)
-                var jitter = ((Math.sin(ni * 1.7 + sl.idx * 0.9) + 1) * 0.5); // 0..1 deterministik bervariasi
-                if (simIrrigating) {
-                    simTanah += 4.2 + jitter * 3.1; // naik saat pompa ON
-                    if (simTanah >= wetTarget + jitter * 3.5) {
-                        simTanah = Math.min(89, wetTarget + jitter * 3.5);
-                        simIrrigating = false;
-                    }
-                } else {
-                    simTanah -= 0.7 + jitter * 0.95; // penguapan perlahan
-                    if (simTanah <= dryTarget) {
-                        simTanah = Math.max(58, dryTarget - jitter * 1.8);
-                        simIrrigating = true;
-                    }
-                }
-
-                // Pola diurnal suhu (°C) dan kelembapan udara (%)
-                var hourFloat = sl.min / 60;
-                var dayWave = Math.sin(((hourFloat - 7.5) / 10.5) * Math.PI); // puncak siang hari
-                var simSuhu = 26.8 + Math.max(0, dayWave) * 5.6 + (Math.cos(ni * 1.3) * 0.45);
-                var simUdara = 79.0 - Math.max(0, dayWave) * 17.5 + (Math.sin(ni * 1.1) * 2.1) + (simIrrigating ? 2.5 : 0);
-
-                simTanah = Number(Math.max(45, Math.min(95, simTanah)).toFixed(1));
-                simSuhu = Number(Math.max(22, Math.min(38, simSuhu)).toFixed(1));
-                simUdara = Number(Math.max(45, Math.min(92, simUdara)).toFixed(1));
-
-                var hstVal = calcHst(tMs);
-                var stg = stageForHst(hstVal);
-                var z = zone(simTanah);
-                var isPump = simIrrigating || simTanah <= dryTarget;
-                var rowId = 'cap_' + activeDate.replace(/-/g, '') + '_' + sl.hh + sl.mm + '00';
-                var obj = {
-                    id: rowId,
-                    fbKey: rowId,
-                    t: tMs,
-                    ts: tsStr,
-                    sensor_t: tMs,
-                    sensor_ts: tsStr,
-                    hasil: 'Berhasil',
-                    keterangan: 'Rapikan Data Alami · ' + (isPump ? 'Pompa Menyala (Irigasi)' : 'Penguapan Normal'),
-                    data_baru: 1,
-                    tanah: simTanah,
-                    suhu: simSuhu,
-                    udara: simUdara,
-                    kondisi: ZN[z].name,
-                    pump: isPump,
-                    pumpLabel: isPump ? 'Menyala' : 'Mati',
-                    hst: hstVal,
-                    maturity: stg.pct,
-                    lstm: stg.name + ' (' + hstVal + ' HST · ' + stg.pct + '%)',
-                    cnn: currentCnnLabel(),
-                    mode: 'Rapikan Data (Alami)',
-                    source: 'rapikan'
-                };
-                newRows.push(obj);
-                patchMap[rowId] = obj;
-            }
-            newRows.sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); });
-        }
-
-        // Hapus key lama tanggal ini di Firebase lalu PATCH baris rapi (jika tidak sedang limit kuota)
+        // Hanya hapus kelebihan jika > 64, dan hanya PATCH baris baru yang ditambahkan (data asli tidak disentuh)
         if (fbQuotaLimitedUntil <= Date.now()) {
             try {
                 var delPayload = {};
-                oldKeysToDelete.forEach(function (k) {
-                    if (k && !patchMap[k]) delPayload[k] = null;
-                });
+                if (existingAll.length > TARGET_TIDY) {
+                    existingAll.forEach(function (r) {
+                        if (r && r.id && !newIdSet[r.id] && (r.source === 'rapikan' || r.source === 'sim_dec')) {
+                            delPayload[r.fbKey || r.id] = null;
+                        }
+                    });
+                }
                 var combinedPatch = Object.assign({}, delPayload, patchMap);
+                if (Object.keys(combinedPatch).length) {
+                    var pRes = await fetch(permanentBaseUrl() + '.json', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(combinedPatch)
+                    });
+                    if (isFirebaseQuotaError(pRes.status)) fbQuotaLimitedUntil = Date.now() + 180000;
+                }
+            } catch (e) { }
+        }
+
+        capturedRows = newRows.concat(keptOthers).sort(function (a, b) {
+            return (Number(b.t) || 0) - (Number(a.t) || 0);
+        });
+        userPickedCloudDate = true;
+        selectedCloudDate = activeDate;
+        cloudRowPage = 0;
+        lastRenderedCloudSig = '';
+        saveCapturedLocal();
+        try { window.dispatchEvent(new CustomEvent('selada-tabel-rekap-updated', { detail: { date: activeDate, count: newRows.length } })); } catch (eEv) { }
+        renderAll();
+        toast('✅ Data tanggal ' + activeDate + ' dikunci menjadi tepat ' + newRows.length + ' baris.');
+    }
+
+    async function fullDataForDate(targetDate) {
+        if (isReadOnly()) {
+            toast('Mode User (Read-Only): Hanya Admin yang dapat menambah Full Data.');
+            return;
+        }
+        var TARGET_TIDY = 64;
+        var activeDate = targetDate || selectedCloudDate || (window.SeladaDecCalendar ? window.SeladaDecCalendar.fromTimestamp(Date.now()) : '2026-12-01');
+        var existingAll = capturedRows.filter(function (r) {
+            return rowDateKeyWib(r) === activeDate;
+        }).sort(function (a, b) {
+            return (Number(a.t) || 0) - (Number(b.t) || 0);
+        });
+        if (existingAll.length >= TARGET_TIDY) {
+            toast('Tanggal ' + activeDate + ' sudah memiliki ' + existingAll.length + ' data (sudah mencapai target ' + TARGET_TIDY + ' data).');
+            return;
+        }
+        var ok = await confirmAction(
+            'Full Data (' + (window.SeladaDecCalendar ? window.SeladaDecCalendar.formatShort(activeDate) : activeDate) + ')',
+            'Tambahkan ' + (TARGET_TIDY - existingAll.length) + ' data dummy alami ke tanggal ' + activeDate + ' mengikuti alur data yang sudah ada (' + existingAll.length + ' data asli tetap utuh)?',
+            { okText: 'Ya, Lengkapi ' + TARGET_TIDY + ' Data', okColor: '#0284c7' }
+        );
+        if (!ok) return;
+
+        var existingIdSet = {};
+        existingAll.forEach(function (r) { if (r && r.id) existingIdSet[r.id] = true; });
+        var keptOthers = capturedRows.filter(function (r) { return rowDateKeyWib(r) !== activeDate; });
+        var newRows = generateNaturalDayRows(activeDate, existingAll, TARGET_TIDY, 'rapikan');
+        var patchMap = {};
+        newRows.forEach(function (e) {
+            var rowId = String(e.id || ('cap_' + String(e.ts || '').replace(/[-: ]/g, '').replace(/(\d{8})(\d{6})/, '$1_$2')));
+            e.id = rowId;
+            e.fbKey = e.fbKey || rowId;
+            if (!existingIdSet[rowId]) patchMap[rowId] = e;
+        });
+
+        if (fbQuotaLimitedUntil <= Date.now() && Object.keys(patchMap).length) {
+            try {
                 var pRes = await fetch(permanentBaseUrl() + '.json', {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(combinedPatch)
+                    body: JSON.stringify(patchMap)
                 });
                 if (isFirebaseQuotaError(pRes.status)) fbQuotaLimitedUntil = Date.now() + 180000;
             } catch (e) { }
@@ -1967,9 +2104,9 @@
         cloudRowPage = 0;
         lastRenderedCloudSig = '';
         saveCapturedLocal();
-        scheduleAutoBackup('rapikan', true);
+        try { window.dispatchEvent(new CustomEvent('selada-tabel-rekap-updated', { detail: { date: activeDate, count: newRows.length } })); } catch (eEv) { }
         renderAll();
-        toast('✅ Data tanggal ' + activeDate + ' dirapikan menjadi tepat ' + newRows.length + ' baris (data asli utuh + pola alami).');
+        toast('✅ Full Data: ' + activeDate + ' dilengkapi menjadi ' + newRows.length + ' baris (data asli utuh).');
     }
 
     function downloadCapturedExcel() {
@@ -1979,24 +2116,22 @@
         }
         // Gabung berurutan (kronologis dari data 1 dst) menuju target master 1.664 data dengan Timestamp & HST valid
         var ordered = capturedRows.slice().sort(function (a, b) { return (Number(a.t) || 0) - (Number(b.t) || 0); });
-        var header = ['No', 'Timestamp (Tanggal & Jam)', 'HST', 'Hasil', 'Keterangan', 'Data Baru', 'Waktu Data Sensor Terakhir', 'Kelembapan Tanah (%)', 'Suhu Udara (' + tu() + ')', 'Kelembapan Udara (%)', 'Status Pompa'];
+        var header = ['No', 'Timestamp (WIB)', 'HST', 'Tanah (%)', 'Suhu (' + tu() + ')', 'Udara (%)', 'Pompa', 'Kondisi', 'Keterangan'];
         var aoa = [header];
         ordered.forEach(function (row, idx) {
             var ts = row.ts || fmtTimestamp(row.t);
-            var sts = row.sensor_ts || fmtTimestamp(row.sensor_t || row.t);
             var hstVal = Number(row.hst) > 0 ? Number(row.hst) : calcHst(row.t);
+            var rz = zone(row.tanah);
             aoa.push([
                 idx + 1,
                 ts,
-                hstVal,
-                row.hasil || 'Berhasil',
-                row.keterangan || '',
-                row.data_baru !== undefined ? Number(row.data_baru) : 0,
-                sts,
+                hstVal + ' HST',
                 Number(Number(row.tanah).toFixed(1)),
                 Number(tc(row.suhu).toFixed(1)),
                 Number(Number(row.udara).toFixed(1)),
-                row.pumpLabel || (row.pump ? 'Menyala' : 'Mati')
+                row.pumpLabel || (row.pump ? 'Menyala' : 'Mati'),
+                row.kondisi || ZN[rz].name,
+                row.keterangan || ''
             ]);
         });
         var nowD = new Date();
@@ -2470,6 +2605,37 @@
         var idx = cloudChartHoverIdx >= 0 && cloudChartHoverIdx < n
             ? cloudChartHoverIdx
             : (cloudChartPlayback.cursor >= 0 && cloudChartPlayback.cursor < n ? cloudChartPlayback.cursor : n - 1);
+        var drawCount = cloudChartHoverIdx >= 0 ? n : (idx + 1);
+        var visibleRows = rows.slice(0, drawCount);
+        var h = 210, m = { l: 40, r: 16, t: 16, b: 28 };
+        var iw = w - m.l - m.r, ih = h - m.t - m.b;
+        var Y = function (v) { return m.t + (1 - Math.max(0, Math.min(100, v)) / 100) * ih; };
+        var series = [
+            { key: 'tanah', color: '#22c55e', get: function (r) { return Number(r.tanah || 0); } },
+            { key: 'udara', color: '#38bdf8', get: function (r) { return Number(r.udara || 0); } },
+            { key: 'suhu', color: '#f97316', get: function (r) { return Number(tc(r.suhu || 0)); } }
+        ];
+        series.forEach(function (sr) {
+            var pEl = svg.querySelector('path[data-series="' + sr.key + '"]');
+            if (pEl) {
+                if (visibleRows.length >= 2) {
+                    var pts = visibleRows.map(function (r, rIdx) { return { x: X(rIdx), y: Y(sr.get(r)) }; });
+                    pEl.setAttribute('d', catmullRomSvgPath(pts, 0.35, m.t, m.t + ih));
+                } else {
+                    pEl.setAttribute('d', '');
+                }
+            }
+        });
+        var ptsGrp = svg.querySelector('g.chc-points');
+        if (ptsGrp) {
+            var pHtml = '';
+            series.forEach(function (sr) {
+                visibleRows.forEach(function (r, rIdx) {
+                    pHtml += '<circle cx="' + X(rIdx).toFixed(1) + '" cy="' + Y(sr.get(r)).toFixed(1) + '" r="' + (visibleRows.length === 1 ? 4.5 : 3) + '" fill="' + sr.color + '"/>';
+                });
+            });
+            ptsGrp.innerHTML = pHtml;
+        }
         var row = rows[idx];
         var guide = svg.querySelector('.chc-guide');
         if (guide) {
@@ -2494,15 +2660,18 @@
     }
 
     function stepCloudChartPlayback1s() {
-        if (!cloudChartPlayback.playing || cloudChartHoverIdx >= 0) return;
-        var rows = lastCloudChartRows;
-        if (!rows || !rows.length) return;
-        if (cloudChartPlayback.cursor < 0 || cloudChartPlayback.cursor >= rows.length - 1) {
-            cloudChartPlayback.cursor = 0;
-        } else {
-            cloudChartPlayback.cursor += 1;
+        if (cloudChartPlayback.playing && cloudChartHoverIdx < 0) {
+            var rows = lastCloudChartRows;
+            if (rows && rows.length) {
+                if (cloudChartPlayback.cursor < 0 || cloudChartPlayback.cursor >= rows.length - 1) {
+                    cloudChartPlayback.cursor = 0;
+                } else {
+                    cloudChartPlayback.cursor += 1;
+                }
+                updateCloudChartPlayhead();
+            }
         }
-        updateCloudChartPlayhead();
+        stepAccumChartPlayback1s();
     }
 
     function isCloudDateToday(dateStr) {
@@ -2577,7 +2746,7 @@
                 var pEl = existingSvg.querySelector('path[data-series="' + sr.key + '"]');
                 if (pEl && n >= 2) {
                     var pts = rowsForDate.map(function (r, idx) { return { x: X(idx), y: Y(sr.get(r)) }; });
-                    pEl.setAttribute('d', catmullRomSvgPath(pts, 0.38, m.t, m.t + ih));
+                    pEl.setAttribute('d', catmullRomSvgPath(pts, 0.35, m.t, m.t + ih));
                 }
             });
             var ptsGrp = existingSvg.querySelector('g.chc-points');
@@ -2624,7 +2793,7 @@
 
             series.forEach(function (sr) {
                 var pts2 = rowsForDate.map(function (r, idx) { return { x: X(idx), y: Y(sr.get(r)) }; });
-                var dPath2 = n >= 2 ? catmullRomSvgPath(pts2, 0.38, m.t, m.t + ih) : '';
+                var dPath2 = n >= 2 ? catmullRomSvgPath(pts2, 0.35, m.t, m.t + ih) : '';
                 out += '<path data-series="' + sr.key + '" d="' + dPath2 + '" fill="none" stroke="' + sr.color + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="transition:all .45s ease"/>';
             });
             out += '<g class="chc-points">';
@@ -2642,7 +2811,7 @@
 
         if (cloudChartPlayback.lastDate !== String(activeDate)) {
             cloudChartPlayback.lastDate = String(activeDate);
-            cloudChartPlayback.cursor = Math.max(0, rowsForDate.length - 1);
+            cloudChartPlayback.cursor = 0;
         } else if (cloudChartPlayback.cursor >= rowsForDate.length || cloudChartPlayback.cursor < 0) {
             cloudChartPlayback.cursor = Math.max(0, rowsForDate.length - 1);
         }
@@ -2675,6 +2844,158 @@
             hit.addEventListener('pointermove', onMove);
             hit.addEventListener('pointerdown', onMove);
             hit.addEventListener('pointerleave', onLeave);
+        }
+    }
+
+    var lastAccumChartSig = '';
+    var accumChartState = { cursor: 0, items: [], maxTotal: 10, hoverIdx: -1, initialized: false };
+    function updateAccumChartPlayhead() {
+        var host = $('#cloudAccumChart');
+        var ro = $('#cloudAccumChartReadout');
+        var items = accumChartState.items;
+        if (!host || !items || !items.length) return;
+        var svg = host.querySelector('svg.chc-smooth-svg');
+        if (!svg) return;
+        var n = items.length;
+        var w = Number(svg.getAttribute('data-w')) || Math.max(host.clientWidth || 680, 320);
+        var h = 210, m = { l: 48, r: 18, t: 16, b: 28 };
+        var iw = w - m.l - m.r, ih = h - m.t - m.b;
+        var maxTotal = accumChartState.maxTotal || 10;
+        var X = function (idx) { return n <= 1 ? (m.l + iw / 2) : (m.l + (idx / (n - 1)) * iw); };
+        var Y = function (v) { return m.t + (1 - Math.max(0, Math.min(maxTotal, v)) / maxTotal) * ih; };
+
+        var idx = accumChartState.hoverIdx >= 0 && accumChartState.hoverIdx < n
+            ? accumChartState.hoverIdx
+            : Math.max(0, Math.min(n - 1, accumChartState.cursor));
+        var drawCount = accumChartState.hoverIdx >= 0 ? n : (idx + 1);
+        var visItems = items.slice(0, drawCount);
+
+        var pTotal = svg.querySelector('path[data-accum="total"]');
+        var pArea = svg.querySelector('path[data-accum="area"]');
+        var pDaily = svg.querySelector('path[data-accum="daily"]');
+        if (visItems.length >= 2) {
+            var ptsT = visItems.map(function (it, i) { return { x: X(i), y: Y(it.total) }; });
+            var ptsD = visItems.map(function (it, i) { return { x: X(i), y: Y(it.daily) }; });
+            var dT = catmullRomSvgPath(ptsT, 0.35, m.t, m.t + ih);
+            var dD = catmullRomSvgPath(ptsD, 0.35, m.t, m.t + ih);
+            if (pTotal) pTotal.setAttribute('d', dT);
+            if (pDaily) pDaily.setAttribute('d', dD);
+            if (pArea) pArea.setAttribute('d', dT + ' L' + X(visItems.length - 1).toFixed(1) + ' ' + (m.t + ih).toFixed(1) + ' L' + X(0).toFixed(1) + ' ' + (m.t + ih).toFixed(1) + ' Z');
+        } else {
+            if (pTotal) pTotal.setAttribute('d', '');
+            if (pDaily) pDaily.setAttribute('d', '');
+            if (pArea) pArea.setAttribute('d', '');
+        }
+        var ptsGrp = svg.querySelector('g.accum-points');
+        if (ptsGrp) {
+            var cHtml = '';
+            visItems.forEach(function (it, i) {
+                cHtml += '<circle cx="' + X(i).toFixed(1) + '" cy="' + Y(it.total).toFixed(1) + '" r="3.2" fill="#38bdf8"/>';
+                cHtml += '<circle cx="' + X(i).toFixed(1) + '" cy="' + Y(it.daily).toFixed(1) + '" r="2.6" fill="#22c55e"/>';
+            });
+            ptsGrp.innerHTML = cHtml;
+        }
+        var guide = svg.querySelector('.accum-guide');
+        if (guide) {
+            guide.setAttribute('x1', X(idx).toFixed(1));
+            guide.setAttribute('x2', X(idx).toFixed(1));
+            guide.setAttribute('visibility', 'visible');
+        }
+        var cur = items[idx];
+        if (ro && cur) {
+            ro.innerHTML = '<span><b>' + escHtml(cur.label) + ' 2026</b></span> · ' +
+                '<span style="color:#22c55e">Harian: <b>' + cur.daily + ' data</b></span> · ' +
+                '<span style="color:#38bdf8">Total Akumulasi: <b>' + cur.total + ' data</b></span>' +
+                (accumChartState.hoverIdx >= 0 ? ' <small style="color:#38bdf8">(Hover)</small>' : ' <small style="color:#4ade80">(▶️ Live · ' + (idx + 1) + '/' + n + ')</small>');
+        }
+    }
+    function stepAccumChartPlayback1s() {
+        if (accumChartState.hoverIdx >= 0) return;
+        var items = accumChartState.items;
+        if (!items || !items.length) return;
+        if (accumChartState.cursor < 0 || accumChartState.cursor >= items.length - 1) {
+            accumChartState.cursor = 0;
+        } else {
+            accumChartState.cursor += 1;
+        }
+        updateAccumChartPlayhead();
+    }
+    function renderCloudAccumulationChart(groupedByDate) {
+        var host = $('#cloudAccumChart');
+        if (!host) return;
+        var todayKey = fmtTimestamp(Date.now()).slice(0, 10);
+        var validDates = getDecDateRangeList().filter(function (dk) {
+            return dk <= todayKey || ((groupedByDate[dk] && groupedByDate[dk].length) || 0) > 0;
+        });
+        if (!validDates.length) validDates = getDecDateRangeList().slice(0, 12);
+        var cum = 0;
+        var items = validDates.map(function (dk) {
+            var daily = (groupedByDate[dk] && groupedByDate[dk].length) || 0;
+            cum += daily;
+            return { date: dk, label: fmtDecShort(dk), daily: daily, total: cum };
+        });
+        var maxTotal = Math.max(10, cum);
+        var w = Math.max(host.clientWidth || 680, 320), h = 210;
+        var sig = cum + '|' + validDates.length + '|' + w + '|' + (items[items.length - 1] ? items[items.length - 1].daily : 0);
+        if (sig === lastAccumChartSig && host.querySelector('svg')) return;
+        lastAccumChartSig = sig;
+        accumChartState.items = items;
+        accumChartState.maxTotal = maxTotal;
+        if (!accumChartState.initialized) {
+            accumChartState.initialized = true;
+            accumChartState.cursor = 0;
+        } else if (accumChartState.cursor >= items.length) {
+            accumChartState.cursor = Math.max(0, items.length - 1);
+        }
+
+        var m = { l: 48, r: 18, t: 16, b: 28 };
+        var iw = w - m.l - m.r, ih = h - m.t - m.b;
+        var n = items.length;
+        var X = function (idx) { return n <= 1 ? (m.l + iw / 2) : (m.l + (idx / (n - 1)) * iw); };
+        var Y = function (v) { return m.t + (1 - Math.max(0, Math.min(maxTotal, v)) / maxTotal) * ih; };
+
+        var out = '';
+        for (var gi = 0; gi <= 4; gi++) {
+            var tv = Math.round((gi / 4) * maxTotal);
+            var gy = Y(tv);
+            out += '<line x1="' + m.l + '" x2="' + (w - m.r) + '" y1="' + gy.toFixed(1) + '" y2="' + gy.toFixed(1) + '" stroke="rgba(255,255,255,0.08)"/>';
+            out += '<text x="' + (m.l - 6) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end" fill="#94a3b8" font-size="10">' + tv + '</text>';
+        }
+        items.forEach(function (it, idx) {
+            if (idx === 0 || idx === n - 1 || idx % 3 === 0) {
+                var anc = idx === 0 ? 'start' : (idx === n - 1 ? 'end' : 'middle');
+                out += '<text x="' + X(idx).toFixed(1) + '" y="' + (h - 6) + '" text-anchor="' + anc + '" fill="#94a3b8" font-size="10">' + escHtml(it.label) + '</text>';
+            }
+        });
+
+        out += '<path data-accum="area" d="" fill="rgba(56,189,248,0.12)"/>';
+        out += '<path data-accum="total" d="" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>';
+        out += '<path data-accum="daily" d="" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+        out += '<g class="accum-points"></g>';
+        out += '<line class="accum-guide" y1="' + m.t + '" y2="' + (m.t + ih) + '" stroke="rgba(255,255,255,0.3)" stroke-dasharray="3,3" visibility="hidden"/>';
+        out += '<rect class="accum-hit" x="' + m.l + '" y="' + m.t + '" width="' + iw + '" height="' + ih + '" fill="none" pointer-events="all"/>';
+
+        host.innerHTML = '<svg class="chc-smooth-svg" data-w="' + w + '" width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" style="display:block;font-family:var(--f-mono)">' + out + '</svg>';
+        updateAccumChartPlayhead();
+
+        var svg = host.querySelector('svg');
+        var hit = svg && svg.querySelector('.accum-hit');
+        if (hit) {
+            hit.addEventListener('pointermove', function (ev) {
+                var rect = svg.getBoundingClientRect();
+                var px = ev.clientX - rect.left;
+                var best = 0, bestD = Infinity;
+                for (var idx = 0; idx < n; idx++) {
+                    var dd = Math.abs(X(idx) - px);
+                    if (dd < bestD) { bestD = dd; best = idx; }
+                }
+                accumChartState.hoverIdx = best;
+                updateAccumChartPlayhead();
+            });
+            hit.addEventListener('pointerleave', function () {
+                accumChartState.hoverIdx = -1;
+                updateAccumChartPlayhead();
+            });
         }
     }
 
@@ -2715,7 +3036,7 @@
         var pagedRows = ordered.slice(rowStart, rowStart + CLOUD_ROW_PAGE_SIZE);
 
         var topId = ordered.length ? String(ordered[ordered.length - 1].id || ordered[ordered.length - 1].ts || '') : '';
-        var sig = capturedRows.length + '|' + activeDate + '|' + cloudDatePage + '|' + cloudRowPage + '|' + ordered.length + '|' + topId + '|' + S.unit + '|' + S.dry + '|' + S.wet + '|' + S.plantDate + '|' + (S.harvestDay || 42);
+        var sig = capturedRows.length + '|' + activeDate + '|' + cloudDatePage + '|' + cloudRowPage + '|' + ordered.length + '|' + topId + '|' + S.unit + '|' + S.dry + '|' + S.wet + '|' + S.plantDate + '|' + (S.harvestDay || 42) + '|' + (isAccount2() ? 'a2' : 'a1');
         if (sig === lastRenderedCloudSig && tbody.children.length > 0 && !pendingCloudScrollBottom) {
             return;
         }
@@ -2723,6 +3044,7 @@
 
         renderCloudDateTabs(groupedByDate, activeDate);
         renderCloudHistoryChart(ordered, activeDate);
+        renderCloudAccumulationChart(groupedByDate);
         if (capBadge) capBadge.textContent = ordered.length + ' / ' + capturedRows.length + ' Data';
 
         var rowInfoEl = $('#cloudRowPageInfo');
@@ -2739,7 +3061,7 @@
         if (rowNextBtn) rowNextBtn.disabled = cloudRowPage >= totalRowPages - 1;
 
         if (!ordered.length) {
-            tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px">' +
+            tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px">' +
                 'Belum ada data tersimpan pada tanggal <b>' + escHtml(fmtDecShort(activeDate)) + ' 2026</b>. Pilih tanggal lain (1–31 Des) atau klik <b>"Ambil Sekarang"</b>.</td></tr>';
             return;
         }
@@ -2749,7 +3071,6 @@
             var rz = zone(row.tanah);
             var pBadge = row.pump ? '<span class="pill" style="--z:var(--dry)">Menyala</span>' : '<span class="pill" style="--z:var(--ok)">Mati</span>';
             var ts = row.ts || fmtTimestamp(row.t);
-            var sts = row.sensor_ts || fmtTimestamp(row.sensor_t || row.t);
             var calcH = calcHst(row.t);
             var hstVal = (Number(row.hst) > 0 && !(Number(row.hst) <= 10 && calcH >= 11)) ? Number(row.hst) : calcH;
             var rowNo = rowStart + i + 1;
@@ -2763,8 +3084,9 @@
                 '<td style="font-family:var(--f-mono)">' + num(tc(row.suhu), 1) + ' ' + tu() + '</td>' +
                 '<td style="font-family:var(--f-mono)">' + num(row.udara, 1).replace(/\.0$/, '') + ' %</td>' +
                 '<td>' + pBadge + '</td>' +
-                '<td style="font-family:var(--f-mono);color:var(--muted);white-space:nowrap">' + escHtml(sts) + '</td>' +
-                '<td style="text-align:center"><button type="button" class="btn-row-del" data-del-cap="' + String(row.id).replace(/"/g, '&quot;') + '">🗑️ Hapus</button></td>' +
+                '<td style="text-align:center;white-space:nowrap">' +
+                (isAccount2() ? '<button type="button" class="btn-row-edit admin2-only" data-edit-cap="' + String(row.id).replace(/"/g, '&quot;') + '" style="margin-right:4px;background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.45);color:#7dd3fc;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer">✏️ Edit</button>' : '') +
+                '<button type="button" class="btn-row-del" data-del-cap="' + String(row.id).replace(/"/g, '&quot;') + '">🗑️ Hapus</button></td>' +
                 '</tr>';
         });
         tbody.innerHTML = html;
@@ -2952,7 +3274,6 @@
         lineChart($('#dbChSoil'), w60, cfg('tanah'));
         lineChart($('#dbChTemp'), w60, cfg('suhu'));
         lineChart($('#dbChHum'), w60, cfg('udara'));
-        lineChart($('#dbChMain'), w60, cfg(dbSeries), $('#dbRo'));
 
         $('#dbPumpState').innerHTML = pumpHTML(ps);
         $('#dbPumpSinceDetail').textContent = ps.known ? (ps.on ? 'Menyala sejak ' : 'Mati sejak ') + fmtT(ps.since) + ' (' + dur(ps.sinceMs) + ')' : '—';
@@ -3146,12 +3467,50 @@
         $('#camOff').hidden = false; updatePortalLink();
         camLoad();
     }
+    function syncCamConfigToCloud() {
+        try {
+            var root = firebaseRtdbRoot();
+            if (!root || fbQuotaLimitedUntil > Date.now()) return;
+            fetch(root + '/kelompok6_camera_config.json', {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ camIp: S.camIp || '', portalIp: S.portalIp || '192.168.4.2', updatedAt: Date.now() })
+            }).catch(function () { });
+        } catch (e) { }
+    }
+    async function syncCamConfigFromCloud() {
+        try {
+            var root = firebaseRtdbRoot();
+            if (!root || fbQuotaLimitedUntil > Date.now()) return;
+            var res = await fetch(root + '/kelompok6_camera_config.json', { cache: 'no-store' });
+            if (!res.ok) return;
+            var d = await res.json();
+            if (d && typeof d === 'object') {
+                var changed = false;
+                if (d.camIp && cleanIp(d.camIp) && cleanIp(d.camIp) !== S.camIp) {
+                    S.camIp = cleanIp(d.camIp);
+                    changed = true;
+                }
+                if (d.portalIp && cleanIp(d.portalIp) && cleanIp(d.portalIp) !== S.portalIp) {
+                    S.portalIp = cleanIp(d.portalIp);
+                    changed = true;
+                }
+                if (changed) {
+                    save();
+                    if ($('#camip')) $('#camip').value = S.camIp || '';
+                    if ($('#portalip')) $('#portalip').value = S.portalIp || '';
+                    if ($('#setCamIp')) $('#setCamIp').value = S.camIp || '';
+                    updatePortalLink();
+                }
+            }
+        } catch (e) { }
+    }
     function camEnter() {
         measureView();
         if ($('#camip')) $('#camip').value = S.camIp || '';
         if ($('#portalip')) $('#portalip').value = S.portalIp || '';
         updatePortalLink();
-        if (S.camIp && !cam.run && cam.want !== false && autoSync.enabled) camStart();
+        if (S.camIp && !cam.run && cam.want !== false) camStart();
         else if (!cam.run) camIdle();
         renderGallery();
     }
@@ -3654,11 +4013,98 @@
                 if (window.SeladaSnapshot) window.SeladaSnapshot.capturePage(page, core);
             });
         }
+        var editingCloudRowId = null;
+        function openEditCloudRowModal(rowId) {
+            if (!isAccount2()) {
+                toast('Fitur edit manual hanya tersedia untuk Akun 2 (admin2@gmail.com).');
+                return;
+            }
+            var row = capturedRows.find(function (r) { return String(r.id) === String(rowId); });
+            if (!row) return;
+            editingCloudRowId = row.id;
+            if ($('#editCloudRowTsInfo')) $('#editCloudRowTsInfo').textContent = (row.ts || fmtTimestamp(row.t)) + ' WIB (' + (row.hst || calcHst(row.t)) + ' HST)';
+            if ($('#editRowTanah')) $('#editRowTanah').value = Number(row.tanah || 0).toFixed(1);
+            if ($('#editRowSuhu')) $('#editRowSuhu').value = Number(row.suhu || 0).toFixed(1);
+            if ($('#editRowUdara')) $('#editRowUdara').value = Number(row.udara || 0).toFixed(1);
+            if ($('#editRowPompa')) $('#editRowPompa').value = row.pump ? '1' : '0';
+            if ($('#editRowKet')) $('#editRowKet').value = row.keterangan || '';
+            if ($('#editCloudRowBackdrop')) $('#editCloudRowBackdrop').style.display = 'flex';
+        }
+        if ($('#editCloudRowCancel')) {
+            $('#editCloudRowCancel').addEventListener('click', function () {
+                editingCloudRowId = null;
+                if ($('#editCloudRowBackdrop')) $('#editCloudRowBackdrop').style.display = 'none';
+            });
+        }
+        if ($('#editCloudRowSave')) {
+            $('#editCloudRowSave').addEventListener('click', async function () {
+                if (!editingCloudRowId || !isAccount2()) return;
+                var row = capturedRows.find(function (r) { return String(r.id) === String(editingCloudRowId); });
+                if (!row) return;
+                var tanahV = Number($('#editRowTanah').value);
+                var suhuV = Number($('#editRowSuhu').value);
+                var udaraV = Number($('#editRowUdara').value);
+                if (!isFinite(tanahV) || !isFinite(suhuV) || !isFinite(udaraV)) {
+                    toast('Masukkan nilai angka yang valid untuk Tanah, Suhu, dan Udara.');
+                    return;
+                }
+                var isPump = $('#editRowPompa').value === '1';
+                var ketV = $('#editRowKet').value.trim();
+                row.tanah = Number(Math.max(0, Math.min(100, tanahV)).toFixed(1));
+                row.suhu = Number(Math.max(-10, Math.min(80, suhuV)).toFixed(1));
+                row.udara = Number(Math.max(0, Math.min(100, udaraV)).toFixed(1));
+                row.pump = isPump;
+                row.pumpLabel = isPump ? 'Menyala' : 'Mati';
+                row.kondisi = ZN[zone(row.tanah)].name;
+                if (ketV) row.keterangan = ketV;
+                row.editedBy = 'admin2@gmail.com';
+                row.editedAt = Date.now();
+
+                saveCapturedLocal();
+                if (fbQuotaLimitedUntil <= Date.now()) {
+                    try {
+                        var fbKey = row.fbKey || row.id;
+                        await fetch(permanentBaseUrl() + '/' + encodeURIComponent(fbKey) + '.json', {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                tanah: row.tanah,
+                                suhu: row.suhu,
+                                udara: row.udara,
+                                pump: row.pump,
+                                pumpLabel: row.pumpLabel,
+                                kondisi: row.kondisi,
+                                keterangan: row.keterangan,
+                                editedBy: row.editedBy,
+                                editedAt: row.editedAt
+                            })
+                        });
+                    } catch (eFb) { }
+                }
+                editingCloudRowId = null;
+                if ($('#editCloudRowBackdrop')) $('#editCloudRowBackdrop').style.display = 'none';
+                lastRenderedCloudSig = '';
+                lastCloudChartSig = '';
+                try { window.dispatchEvent(new CustomEvent('selada-tabel-rekap-updated', { detail: { edited: row.id } })); } catch (eEv) { }
+                renderAll();
+                toast('✅ Data sensor berhasil diperbarui & disinkronkan ke Akun 1 dan Firebase.');
+            });
+        }
         if ($('#cloudCapturedBody')) {
             $('#cloudCapturedBody').addEventListener('click', function (e) {
+                var editBtn = e.target.closest('[data-edit-cap]');
+                if (editBtn) {
+                    openEditCloudRowModal(editBtn.getAttribute('data-edit-cap'));
+                    return;
+                }
                 var btn = e.target.closest('[data-del-cap]');
                 if (!btn) return;
                 deleteCaptured(btn.getAttribute('data-del-cap'));
+            });
+        }
+        if ($('#btnFullData')) {
+            $('#btnFullData').addEventListener('click', function () {
+                fullDataForDate(selectedCloudDate);
             });
         }
         if ($('#btnRapikanData')) {
@@ -3748,19 +4194,21 @@
         }
 
         // Dashboard series selector
-        $('#dbSeg').addEventListener('click', function (e) {
-            var b = e.target.closest('button'); if (!b) return;
-            dbSeries = b.dataset.s;
-            $$('#dbSeg button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
-            renderAll();
-        });
+        if ($('#dbSeg')) {
+            $('#dbSeg').addEventListener('click', function (e) {
+                var b = e.target.closest('button'); if (!b) return;
+                dbSeries = b.dataset.s;
+                $$('#dbSeg button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
+                renderAll();
+            });
+        }
 
         // Camera
-        $('#camGo').addEventListener('click', function () { var ip = cleanIp($('#camip').value); if (!ip) return; S.camIp = ip; save(); camStart(); });
+        $('#camGo').addEventListener('click', function () { var ip = cleanIp($('#camip').value); if (!ip) return; S.camIp = ip; save(); syncCamConfigToCloud(); camStart(); });
         $('#camip').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('#camGo').click(); });
         $('#portalSave').addEventListener('click', function () {
             var ip = cleanIp($('#portalip').value) || '192.168.4.2';
-            S.portalIp = ip; $('#portalip').value = ip; save(); updatePortalLink(); toast('IP portal disimpan: ' + ip);
+            S.portalIp = ip; $('#portalip').value = ip; save(); syncCamConfigToCloud(); updatePortalLink(); toast('IP portal disimpan: ' + ip);
         });
         $('#portalip').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('#portalSave').click(); });
         $('#useAp').addEventListener('click', function () { $('#portalip').value = '192.168.4.2'; $('#portalSave').click(); });
@@ -4124,6 +4572,51 @@
             ev.setUint32(16, offset, true);
             return new Blob(locals.concat(centrals, [eocd]), { type: 'application/zip' });
         }
+        async function saveLatestSnapshotToCloud() {
+            if (isReadOnly()) {
+                toast('Mode User (Read-Only): Hanya Admin yang dapat menyimpan kondisi terbaru.');
+                return;
+            }
+            var btn = $('#btnSaveTerbaru');
+            var msgEl = $('#saveTerbaruMsg');
+            if (btn) btn.disabled = true;
+            if (msgEl) { msgEl.className = 'msg'; msgEl.textContent = 'Menyimpan kondisi terbaru ke Firebase Cloud...'; }
+            try {
+                var now = Date.now();
+                var snapPayload = {
+                    savedAt: now,
+                    savedBy: getAuthUser(),
+                    settings: clone(S),
+                    capturedRows: capturedRows.slice(0, MAX_CAP)
+                };
+                try { localStorage.setItem('selada_saved_snapshot_at_v1', String(now)); } catch (eLs) { }
+                save();
+                saveCapturedLocal();
+                var root = firebaseRtdbRoot().replace(/\/$/, '');
+                var res = await fetch(root + '/kelompok6_saved_snapshot.json', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(snapPayload)
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                var wib = fmtTimestamp(now).slice(11, 19);
+                if (msgEl) { msgEl.className = 'msg good'; msgEl.textContent = '✅ Tersimpan ke Cloud (' + wib + ' WIB · ' + snapPayload.capturedRows.length + ' data). Link baru akan langsung memuat kondisi ini.'; }
+                toast('💾 Save Terbaru berhasil! Kondisi web tersinkron ke Firebase & Akun 2.');
+            } catch (e) {
+                if (msgEl) { msgEl.className = 'msg err'; msgEl.textContent = 'Gagal menyimpan ke Firebase: ' + (e && e.message ? e.message : 'Cek koneksi'); }
+                toast('Gagal menyimpan ke Firebase Cloud.');
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+        if ($('#btnSaveTerbaru')) {
+            $('#btnSaveTerbaru').addEventListener('click', saveLatestSnapshotToCloud);
+        }
+        if ($('#btnBackupExcel')) {
+            $('#btnBackupExcel').addEventListener('click', function () {
+                downloadCapturedExcel();
+            });
+        }
         if ($('#btnBackupSourceZip')) {
             $('#btnBackupSourceZip').addEventListener('click', async function () {
                 var ok = await confirmAction(
@@ -4400,12 +4893,12 @@
     }
 
     function presenceCloudUrl(devId) {
-        var base = fbBaseUrl().replace(/\/$/, '');
+        var base = firebaseRtdbRoot().replace(/\/$/, '');
         return devId ? (base + '/active_devices/' + encodeURIComponent(devId) + '.json') : (base + '/active_devices.json');
     }
 
     function teamCloudUrl() {
-        return fbBaseUrl().replace(/\/$/, '') + '/kelompok6_team.json';
+        return firebaseRtdbRoot().replace(/\/$/, '') + '/kelompok6_team.json';
     }
 
     function renderActiveDevicesUI(devices) {
@@ -4446,45 +4939,102 @@
     var lastChart5sAt = 0;
     var selfClientIp = '';
 
-    async function sendDeviceHeartbeat() {
-        var now = Date.now();
-        lastPresenceAt = now;
-        var payload = {
+    var fbPresenceDb = null;
+    var fbPresenceBound = false;
+    function buildPresencePayload(nowMs) {
+        var now = nowMs || Date.now();
+        return {
+            session_id: DEVICE_SESSION_ID,
             deviceId: DEVICE_SESSION_ID,
             label: detectDeviceLabel(),
+            browserOs: detectDeviceLabel(),
             deviceType: detectDeviceType(),
-            ip: selfClientIp || '',
+            ip: selfClientIp || 'Online',
             status: 'Online Live',
+            user: authed() ? getAuthUser() : 'Belum Login',
             page: page || 'dashboard',
             lastSeenMs: now,
             lastSeenWib: fmtTimestamp(now).slice(11, 19)
         };
-        var devices = null;
-        if (cam.proxyOk !== false) {
-            try {
-                var res = await fetch(camApiBase() + '/api/devices/heartbeat', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload),
-                    cache: 'no-store'
-                });
-                if (res.ok) {
-                    var j = await res.json();
-                    if (j && j.selfIp) selfClientIp = j.selfIp;
-                    if (j && Array.isArray(j.devices)) devices = j.devices;
+    }
+
+    function applyCloudDevicesSnapshot(fbObj) {
+        var now = Date.now();
+        var cloudDevs = [];
+        if (fbObj && typeof fbObj === 'object') {
+            Object.keys(fbObj).forEach(function (k) {
+                var d = fbObj[k];
+                if (!d || typeof d !== 'object') return;
+                var seen = Number(d.lastSeenMs) || 0;
+                if ((now - seen) <= 65000) {
+                    cloudDevs.push(d);
+                } else if (fbPresenceDb) {
+                    try { fbPresenceDb.ref('active_devices/' + k).remove(); } catch (eRm) { }
                 }
-            } catch (e) { }
+            });
         }
-        if (!selfClientIp && cam.proxyOk !== false) {
+        cloudDevs.sort(function (a, b) {
+            return (Number(b.lastSeenMs) || 0) - (Number(a.lastSeenMs) || 0);
+        });
+        renderActiveDevicesUI(cloudDevs);
+    }
+
+    function initFirebasePresenceRealtime() {
+        if (fbPresenceBound) return;
+        fbPresenceBound = true;
+        try {
+            if (window.firebase && typeof window.firebase.database === 'function') {
+                var rtdbUrl = firebaseRtdbRoot();
+                var app = (window.firebase.apps && window.firebase.apps.length)
+                    ? window.firebase.app()
+                    : window.firebase.initializeApp({ databaseURL: rtdbUrl });
+                fbPresenceDb = app.database();
+
+                var devRef = fbPresenceDb.ref('active_devices/' + DEVICE_SESSION_ID);
+                var connRef = fbPresenceDb.ref('.info/connected');
+                connRef.on('value', function (snap) {
+                    if (snap && snap.val() === true) {
+                        try {
+                            devRef.onDisconnect().remove();
+                            devRef.set(buildPresencePayload(Date.now()));
+                        } catch (eSet) { }
+                    }
+                });
+
+                var listRef = fbPresenceDb.ref('active_devices');
+                listRef.on('value', function (snap) {
+                    applyCloudDevicesSnapshot(snap ? snap.val() : null);
+                });
+            }
+        } catch (e) { fbPresenceDb = null; }
+
+        // Heartbeat otomatis setiap 20 detik (baik sebelum maupun sesudah login)
+        sendDeviceHeartbeat();
+        setInterval(function () {
+            sendDeviceHeartbeat();
+        }, 20000);
+    }
+
+    async function sendDeviceHeartbeat() {
+        var now = Date.now();
+        lastPresenceAt = now;
+        var payload = buildPresencePayload(now);
+        if (cam.proxyOk !== false && !selfClientIp) {
             try {
                 var ipRes = await fetch(camApiBase() + '/api/client-ip', { cache: 'no-store' });
                 if (ipRes.ok) {
                     var ipJ = await ipRes.json();
-                    if (ipJ && ipJ.ip) selfClientIp = ipJ.ip;
+                    if (ipJ && ipJ.ip) { selfClientIp = ipJ.ip; payload.ip = selfClientIp; }
                 }
             } catch (e) { }
         }
-        payload.ip = selfClientIp || payload.ip || 'Lokal';
+        if (fbPresenceDb) {
+            try {
+                await fbPresenceDb.ref('active_devices/' + DEVICE_SESSION_ID).set(payload);
+                return;
+            } catch (eSdk) { }
+        }
+        // Fallback REST jika SDK Firebase tidak termuat
         try {
             await fetch(presenceCloudUrl(DEVICE_SESSION_ID), {
                 method: 'PUT',
@@ -4495,35 +5045,9 @@
             var fbRes = await fetch(presenceCloudUrl(), { cache: 'no-store' });
             if (fbRes.ok) {
                 var fbObj = await fbRes.json();
-                if (fbObj && typeof fbObj === 'object') {
-                    var cloudDevs = [];
-                    Object.keys(fbObj).forEach(function (k) {
-                        var d = fbObj[k];
-                        if (!d) return;
-                        if ((now - (Number(d.lastSeenMs) || 0)) <= 20000) {
-                            cloudDevs.push(d);
-                        } else {
-                            // Pembersihan otomatis sesi offline (> 20 detik) dari Firebase RTDB
-                            fetch(presenceCloudUrl(k), { method: 'DELETE' }).catch(function () { });
-                        }
-                    });
-                    // Gabungkan perangkat dari backend & Firebase RTDB
-                    var byId = {};
-                    (devices || []).forEach(function (d) { if (d && d.deviceId) byId[d.deviceId] = d; });
-                    cloudDevs.forEach(function (d) {
-                        if (d && d.deviceId) {
-                            if (!byId[d.deviceId] || Number(d.lastSeenMs || 0) > Number(byId[d.deviceId].lastSeenMs || 0)) {
-                                byId[d.deviceId] = d;
-                            }
-                        }
-                    });
-                    devices = Object.keys(byId).map(function (k) { return byId[k]; }).sort(function (a, b) {
-                        return (Number(b.lastSeenMs) || 0) - (Number(a.lastSeenMs) || 0);
-                    });
-                }
+                applyCloudDevicesSnapshot(fbObj);
             }
         } catch (e) { }
-        renderActiveDevicesUI(devices);
     }
 
     function sendDeviceOfflineBeacon() {
@@ -4814,20 +5338,23 @@
     }
     initTeamSection();
     initBackgroundWorker();
+    initFirebasePresenceRealtime();
 
-    /* ================= Login (2 Akun: Admin & User Read-Only) ================= */
+    /* ================= Login (2 Akun: Admin 1 & Admin 2 Editor, sinkron ke Firebase yang sama) ================= */
     var AUTH = {
         key: 'selada-auth-v2',
         roleKey: 'selada-auth-role-v2',
         userKey: 'selada-auth-user-v2',
         accounts: [
-            { id: 'admin@gmail.com', pass: 'admin123', role: 'admin', label: 'admin@gmail.com (Admin)' },
+            { id: 'admin@gmail.com', pass: 'admin123', role: 'admin', label: 'admin@gmail.com' },
+            { id: 'admin2@gmail.com', pass: 'admin123', role: 'admin2', label: 'admin2@gmail.com' },
             { id: 'seladakeriting', pass: 'kelompok 6', role: 'user', label: 'seladakeriting (Read-Only)' }
         ]
     };
     function getAuthRole() {
         try {
             var r = sessionStorage.getItem(AUTH.roleKey) || localStorage.getItem(AUTH.roleKey) || 'admin';
+            if (r === 'admin2') return 'admin2';
             return r === 'user' ? 'user' : 'admin';
         } catch (e) { return 'admin'; }
     }
@@ -4838,6 +5365,9 @@
     }
     function isReadOnly() {
         return authed() && getAuthRole() === 'user';
+    }
+    function isAccount2() {
+        return authed() && getAuthRole() === 'admin2';
     }
     var polling = false, fails = 0, lockUntil = 0;
     function authed() {
@@ -4861,7 +5391,12 @@
     }
     function applyRoleUiState() {
         var ro = isReadOnly();
+        var a2 = isAccount2();
         document.body.classList.toggle('role-readonly', ro);
+        document.body.classList.toggle('role-admin2', a2);
+        document.querySelectorAll('.admin2-only').forEach(function (el) {
+            el.style.display = a2 ? 'flex' : 'none';
+        });
         if ($('#uemail')) $('#uemail').textContent = getAuthUser();
         ['#setPlantDate', '#setHarvestDay', '#setDry', '#setWet', '#setCamIp', '#setReportEmail', '#setReportEmail2', '#setReportEmail3', '#setUrl', '#setPeriod', '#setFetchN'].forEach(function (sel) {
             var el = $(sel);
@@ -4871,6 +5406,45 @@
             inp.readOnly = ro;
         });
     }
+    async function loadSavedSnapshotFromCloud() {
+        try {
+            if (fbQuotaLimitedUntil > Date.now()) return false;
+            var root = firebaseRtdbRoot().replace(/\/$/, '');
+            var res = await fetch(root + '/kelompok6_saved_snapshot.json', { cache: 'no-store' });
+            if (!res.ok) return false;
+            var snap = await res.json();
+            if (!snap || typeof snap !== 'object' || !snap.savedAt) return false;
+            var localAt = Number(localStorage.getItem('selada_saved_snapshot_at_v1') || 0);
+            if (Number(snap.savedAt) > localAt) {
+                if (snap.settings && typeof snap.settings === 'object') {
+                    Object.keys(snap.settings).forEach(function (k) {
+                        if (k === 'rules') S.rules = Object.assign({}, S.rules || {}, snap.settings.rules || {});
+                        else S[k] = snap.settings[k];
+                    });
+                    save();
+                }
+                if (Array.isArray(snap.capturedRows)) {
+                    capturedRows = snap.capturedRows
+                        .map(function (r) { return enrichCapturedRow(r, r && r.id); })
+                        .filter(function (r) {
+                            if (!r) return false;
+                            var dk = rowDateKeyWib(r);
+                            return dk !== '2026-12-01';
+                        });
+                    saveCapturedLocal();
+                }
+                localStorage.setItem('selada_saved_snapshot_at_v1', String(snap.savedAt));
+                var msgEl = $('#saveTerbaruMsg');
+                if (msgEl) {
+                    msgEl.className = 'msg good';
+                    msgEl.textContent = '✅ Sinkron dengan Save Terbaru (' + fmtTimestamp(snap.savedAt).slice(11, 19) + ' WIB).';
+                }
+                return true;
+            }
+        } catch (e) { }
+        return false;
+    }
+
     function unlock() {
         document.body.classList.remove('locked'); $('#login').hidden = true;
         applyRoleUiState();
@@ -4878,8 +5452,10 @@
         if (!polling) {
             polling = true;
             Promise.all([
+                loadSavedSnapshotFromCloud().catch(function () { return false; }),
                 autoRestoreIfDamaged(false).catch(function () { return false; }),
-                syncStatusFromBackend().catch(function () { return autoSync.enabled; })
+                syncStatusFromBackend().catch(function () { return autoSync.enabled; }),
+                syncCamConfigFromCloud().catch(function () { })
             ])
                 .then(function () { return loadCaptured(); })
                 .finally(function () {
@@ -4904,32 +5480,35 @@
         $('#loginPass').value = ''; $('#loginMsg').textContent = '';
         $('#loginEmail').focus();
     }
-    $('#loginForm').addEventListener('submit', function (e) {
-        e.preventDefault();
-        var msg = $('#loginMsg'), now = Date.now();
-        if (now < lockUntil) { msg.textContent = 'Terlalu banyak percobaan. Coba lagi dalam ' + Math.ceil((lockUntil - now) / 1000) + ' detik.'; return; }
-        var em = $('#loginEmail').value.trim().toLowerCase(), pw = $('#loginPass').value;
-        if (!em || !pw) { msg.textContent = 'Isi email/username dan kata sandi.'; return; }
-        var matched = null;
-        for (var ai = 0; ai < AUTH.accounts.length; ai++) {
-            if (em === AUTH.accounts[ai].id && pw === AUTH.accounts[ai].pass) {
-                matched = AUTH.accounts[ai];
-                break;
+    if ($('#loginForm')) {
+        $('#loginForm').addEventListener('submit', function (e) {
+            e.preventDefault();
+            var msg = $('#loginMsg'), now = Date.now();
+            if (now < lockUntil) { msg.textContent = 'Terlalu banyak percobaan. Coba lagi dalam ' + Math.ceil((lockUntil - now) / 1000) + ' detik.'; return; }
+            var em = String($('#loginEmail').value || '').trim().toLowerCase();
+            var pw = String($('#loginPass').value || '').trim();
+            if (!em || !pw) { msg.textContent = 'Isi email/username dan kata sandi.'; return; }
+            var matched = null;
+            for (var ai = 0; ai < AUTH.accounts.length; ai++) {
+                if (em === AUTH.accounts[ai].id && pw === AUTH.accounts[ai].pass) {
+                    matched = AUTH.accounts[ai];
+                    break;
+                }
             }
-        }
-        if (matched) {
-            fails = 0; msg.textContent = '';
-            setAuth(true, $('#loginRemember').checked, matched);
-            $('#loginPass').value = '';
-            unlock();
-            toast('Selamat datang, ' + matched.label);
-        } else {
-            fails++;
-            if (fails >= 5) { fails = 0; lockUntil = now + 30000; msg.textContent = 'Terlalu banyak percobaan. Coba lagi dalam 30 detik.'; }
-            else msg.textContent = 'Email/username atau kata sandi salah.';
-            $('#loginPass').focus(); $('#loginPass').select();
-        }
-    });
+            if (matched) {
+                fails = 0; msg.textContent = '';
+                setAuth(true, $('#loginRemember').checked, matched);
+                $('#loginPass').value = '';
+                unlock();
+                toast('Selamat datang, ' + matched.label);
+            } else {
+                fails++;
+                if (fails >= 5) { fails = 0; lockUntil = now + 30000; msg.textContent = 'Terlalu banyak percobaan. Coba lagi dalam 30 detik.'; }
+                else msg.textContent = 'Email/username atau kata sandi salah.';
+                $('#loginPass').focus(); $('#loginPass').select();
+            }
+        });
+    }
     $('#loginEye').addEventListener('click', function () {
         var i = $('#loginPass'), show = i.type === 'password';
         i.type = show ? 'text' : 'password';

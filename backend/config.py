@@ -14,7 +14,7 @@ MAX_GAP_HOURS = 3            # celah terpanjang yang boleh diisi interpolasi lin
 FETCH_CHUNK_HOURS = 3
 FETCH_CONCURRENCY = 4
 OFFLINE_AFTER_SECONDS = 15
-CNN_UNCERTAIN_BELOW = 0.60
+CNN_UNCERTAIN_BELOW = float(os.environ.get("CNN_UNCERTAIN_BELOW", "0.35"))
 DEFAULT_TZ = "Asia/Jakarta"
 DEFAULT_DAYS = 14
 

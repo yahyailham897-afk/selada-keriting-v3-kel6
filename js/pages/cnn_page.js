@@ -143,12 +143,12 @@
             varSum += dg * dg;
 
             var exg = 2 * g - r - b;
-            var inHsvLeafSpectrum = (hue >= 34 && hue <= 165 && sat >= 0.14 && val >= 0.14);
-            var isLeafPixel = (exg > 15) && (g > r) && (g > b) && inHsvLeafSpectrum;
+            var inHsvLeafSpectrum = (hue >= 28 && hue <= 170 && sat >= 0.08 && val >= 0.10);
+            var isLeafPixel = (exg > 5) && (g >= r) && (g >= b) && inHsvLeafSpectrum;
             if (isLeafPixel) rawMask[pixelIdx] = 1;
         }
 
-        // Pass 3: Reduksi noise 3x3 (buang piksel terisolasi dari background/tanah) & klasifikasi warna semantik
+        // Pass 3: Reduksi noise 3x3 (toleran untuk foto buram/resolusi rendah) & klasifikasi warna semantik
         for (var py = 0; py < h; py++) {
             for (var px = 0; px < w; px++) {
                 var pIdx = py * w + px;
@@ -165,7 +165,7 @@
                             if (rawMask[ny * w + nx]) nbrs++;
                         }
                     }
-                    keepLeaf = (nbrs >= 2);
+                    keepLeaf = (nbrs >= 1);
                 }
 
                 var color = null;
@@ -232,22 +232,19 @@
         var leafWidthCm = leafWidthPx / SCALE_PX_PER_CM;
         var leafHeightCm = leafHeightPx / SCALE_PX_PER_CM;
 
-        // Validasi / Penolakan Foto Otomatis:
-        // Tolak jika cakupan tanaman < 8%, jumlah piksel daun < 1500, atau kerapatan daun < 10%
-        var rejectReasons = [];
-        if (leafCoverage < 0.08) {
-            rejectReasons.push('Cakupan tanaman ' + (leafCoverage * 100).toFixed(1) + '% (< 8% minimum).');
-        }
-        if (rawLeafTotal < 1500) {
-            rejectReasons.push('Jumlah piksel daun ' + rawLeafTotal + ' px (< 1500 piksel minimum).');
-        }
-        if (leafDensity < 0.10) {
-            rejectReasons.push('Kerapatan daun ' + (leafDensity * 100).toFixed(1) + '% (< 10% minimum).');
-        }
-
-        var isLettuce = (rejectReasons.length === 0);
-        var rejectReason = rejectReasons.length ? rejectReasons.join(' ') : '';
-        var similarityIndex = Number(clamp((greenRatio * 0.55 + Math.min(1, leafCoverage / 0.35) * 0.25 + Math.min(1, leafDensity / 0.55) * 0.20) * 100, 0, 99.5).toFixed(1));
+        // Validasi / Penolakan Foto Otomatis (Ambang batas sangat longgar):
+        // Hanya tolak jika probabilitas "Bukan Selada Keriting" > 65% (keyakinan selada keriting < 35%)
+        var covScore = Math.min(1, leafCoverage / 0.12);
+        var pixScore = Math.min(1, rawLeafTotal / 900);
+        var denScore = Math.min(1, leafDensity / 0.25);
+        var colScore = Math.min(1, (greenRatio + yellowRatio * 0.85) / 0.55);
+        var lettuceConfidence = (rawLeafTotal < 120 || leafCoverage < 0.012)
+            ? Number(clamp((leafCoverage / 0.012) * 20, 0, 25).toFixed(1))
+            : Number(clamp((covScore * 0.35 + pixScore * 0.25 + denScore * 0.15 + colScore * 0.25) * 100, 0, 99.5).toFixed(1));
+        var nonLettuceProb = Number((100 - lettuceConfidence).toFixed(1));
+        var isLettuce = (nonLettuceProb <= 65 && lettuceConfidence >= 35);
+        var rejectReason = isLettuce ? '' : ('Probabilitas Bukan Selada Keriting ' + nonLettuceProb.toFixed(1) + '% (> 65% batas penolakan; keyakinan selada ' + lettuceConfidence.toFixed(1) + '% < 35%).');
+        var similarityIndex = lettuceConfidence;
 
         // Kematangan: K = min(100%, (0.85 * (L / 20) + 0.15 * RasioHijau) * 100%)
         var rawK = (0.85 * (leafWidthCm / 20.0) + 0.15 * greenRatio) * 100.0;
@@ -398,11 +395,19 @@
             renderPosNegTable();
         }
 
+        var CNN_PHOTOS_BY_DATE_KEY = 'selada_cnn_photos_by_date_v1';
+        var cnnPhotosByDate = {};
+
         function loadStoredPhotosAndRows() {
             try {
                 var p = JSON.parse(localStorage.getItem(CNN_PHOTOS_KEY) || '[]');
                 cnnStoredPhotos = Array.isArray(p) ? p : [];
             } catch (e) { cnnStoredPhotos = []; }
+            try {
+                var byD = JSON.parse(localStorage.getItem(CNN_PHOTOS_BY_DATE_KEY) || '{}');
+                cnnPhotosByDate = (byD && typeof byD === 'object' && !Array.isArray(byD)) ? byD : {};
+                window.SeladaCnnPhotosByDate = cnnPhotosByDate;
+            } catch (e) { cnnPhotosByDate = {}; window.SeladaCnnPhotosByDate = {}; }
             try {
                 var r = JSON.parse(localStorage.getItem(CNN_UPLOADED_TBL_KEY) || '[]');
                 cnnUploadedRows = Array.isArray(r) ? r : [];
@@ -413,9 +418,10 @@
             } catch (e) { cnnCompPredRows = cnnUploadedRows.slice(); }
         }
         function saveStoredPhotosAndRows() {
-            try { localStorage.setItem(CNN_PHOTOS_KEY, JSON.stringify(cnnStoredPhotos.slice(0, 24))); } catch (e) { }
-            try { localStorage.setItem(CNN_UPLOADED_TBL_KEY, JSON.stringify(cnnUploadedRows.slice(0, 100))); } catch (e) { }
-            try { localStorage.setItem(CNN_COMP_PRED_KEY, JSON.stringify(cnnCompPredRows.slice(0, 100))); } catch (e) { }
+            try { localStorage.setItem(CNN_PHOTOS_KEY, JSON.stringify(cnnStoredPhotos.slice(0, 120))); } catch (e) { }
+            try { localStorage.setItem(CNN_PHOTOS_BY_DATE_KEY, JSON.stringify(cnnPhotosByDate)); } catch (e) { }
+            try { localStorage.setItem(CNN_UPLOADED_TBL_KEY, JSON.stringify(cnnUploadedRows.slice(0, 200))); } catch (e) { }
+            try { localStorage.setItem(CNN_COMP_PRED_KEY, JSON.stringify(cnnCompPredRows.slice(0, 200))); } catch (e) { }
         }
         function getSelectedTrainDate() {
             var sel = $('#cnnTrainDateSelect');
@@ -507,7 +513,22 @@
                 stageName: stName,
                 similarity: stats.similarityIndex
             });
-            if (cnnStoredPhotos.length > 50) cnnStoredPhotos = cnnStoredPhotos.slice(0, 50);
+            if (cnnStoredPhotos.length > 120) cnnStoredPhotos = cnnStoredPhotos.slice(0, 120);
+            if (activeTrainDate && dataUrl) {
+                cnnPhotosByDate[activeTrainDate] = {
+                    trainDate: activeTrainDate,
+                    file: fname,
+                    isLettuce: !!stats.isLettuce,
+                    leafWidthCm: stats.isLettuce ? Number(stats.leafWidthCm.toFixed(2)) : 0,
+                    greenRatio: Math.round((stats.greenRatio || 0) * 100),
+                    maturityPct: stats.isLettuce ? Math.round(stats.maturityPct || 0) : 0,
+                    stageName: stName,
+                    similarity: stats.similarityIndex,
+                    imgDataUrl: dataUrl,
+                    t: now
+                };
+                window.SeladaCnnPhotosByDate = cnnPhotosByDate;
+            }
             var rowRec = {
                 id: 'ur_' + now + '_' + Math.random().toString(36).slice(2, 5),
                 t: now,
@@ -1169,10 +1190,7 @@
             }
             var trainDateSel = $('#cnnTrainDateSelect');
             if (trainDateSel && window.SeladaDecCalendar) {
-                var decDates = window.SeladaDecCalendar.getDates().filter(function (dk) {
-                    return dk >= '2026-12-02' && dk <= '2026-12-12';
-                });
-                if (!decDates.length) decDates = window.SeladaDecCalendar.getDates();
+                var decDates = window.SeladaDecCalendar.getDates();
                 var defDate = window.SeladaDecCalendar.fromTimestamp(Date.now());
                 if (decDates.indexOf(defDate) < 0) defDate = decDates[decDates.length - 1];
                 trainDateSel.innerHTML = decDates.map(function (dk) {
@@ -1182,9 +1200,15 @@
                     return '<option value="' + dk + '"' + (dk === defDate ? ' selected' : '') + '>' + window.SeladaDecCalendar.formatFull(dk) + hstLbl + '</option>';
                 }).join('');
                 trainDateSel.addEventListener('change', function () {
+                    var selDk = this.value;
                     renderStoredPhotosGrid();
                     renderUploadedCompTable();
-                    core.toast('📅 Filter Tanggal Latih CNN: ' + window.SeladaDecCalendar.formatFull(this.value));
+                    try {
+                        window.dispatchEvent(new CustomEvent('selada-cnn-date-changed', {
+                            detail: { trainDate: selDk, photo: cnnPhotosByDate[selDk] || null }
+                        }));
+                    } catch (e) { }
+                    core.toast('📅 Filter Tanggal Latih CNN: ' + window.SeladaDecCalendar.formatFull(selDk));
                 });
             }
             loadStoredPhotosAndRows();
@@ -1508,7 +1532,8 @@
                 spotRatio: Math.round(stats.spotRatio * 100),
                 holeRatio: Math.round(stats.holeRatio * 100),
                 imgDataUrl: dataUrl,
-                timestamp: Date.now()
+                userUploaded: true,
+                uploadedAt: Date.now()
             };
 
             window.SeladaLastCNN = cnnDataPayload;
@@ -1829,7 +1854,7 @@
                     if (!saved) {
                         try { saved = JSON.parse(localStorage.getItem('selada_last_cnn') || 'null'); } catch (e) { }
                     }
-                    if (saved && saved.imgDataUrl) {
+                    if (saved && saved.imgDataUrl && saved.userUploaded) {
                         currentDataUrl = saved.imgDataUrl;
                         currentFile = { name: saved.file || 'citra_tersimpan.jpg', size: 0 };
                         var origImg = $('#cnnOrigImg');

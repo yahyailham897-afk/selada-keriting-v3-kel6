@@ -49,7 +49,7 @@
             <p class="hint">Masuk untuk membuka dashboard pemantauan.</p>
             <form class="loginform" id="loginForm" novalidate>
                 <div><label class="label" for="loginEmail">Email / Username</label><input type="text" id="loginEmail"
-                        autocomplete="username" placeholder="admin@gmail.com / seladakeriting" required></div>
+                        autocomplete="username" placeholder="admin@gmail.com / admin2@gmail.com" required></div>
                 <div><label class="label" for="loginPass">Kata sandi</label>
                     <div class="passwrap"><input type="password" id="loginPass" autocomplete="current-password"
                             placeholder="Kata sandi" required><button type="button" id="loginEye"
@@ -178,13 +178,6 @@
                                 <span class="clock-calendar-sub" id="headerLiveDate">Memuat Hari...</span>
                             </div>
 
-                            <!-- Indikator Perangkat Aktif (Multi-Device Live Sync) -->
-                            <div class="active-devices-pill" id="activeDevicesPill"
-                                title="Jumlah perangkat yang sedang mengakses web & tersinkronisasi live">
-                                <span class="adp-dot"></span>
-                                <span id="activeDevicesCount">1 Perangkat Aktif</span>
-                            </div>
-
                             <!-- Toggle Switch Auto-Sync (10 Menit) di Header Utama (Default OFF) -->
                             <button class="autosync-toggle-btn" type="button" id="btnHeaderAutoSyncToggle" role="switch"
                                 aria-checked="false"
@@ -194,34 +187,6 @@
                                     <span class="ast-label">Auto-Sync (10 Menit)</span>
                                     <b class="ast-badge" id="headerAutoSyncBadge">AUTO-SYNC: OFF</b>
                                 </span>
-                            </button>
-                        </div>
-
-                        <div class="ctb-row ctb-row-2">
-                            <!-- Action Button: Buat Laporan Gmail -->
-                            <button class="btn btn-action-laporan" type="button" id="btnHeaderKirimLaporan">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
-                                    style="width:16px;height:16px">
-                                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                                    <polyline points="14 2 14 8 20 8" />
-                                    <line x1="16" y1="13" x2="8" y2="13" />
-                                    <line x1="16" y1="17" x2="8" y2="17" />
-                                    <polyline points="10 9 9 9 8 9" />
-                                </svg>
-                                <span>Laporan Gmail</span>
-                            </button>
-
-                            <!-- Action Button: Refresh Seluruh Web -->
-                            <button class="btn ghost small btn-refresh-header" type="button" id="btnHeaderRefresh"
-                                title="Segarkan semua data & tampilan web">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
-                                    style="width:14px;height:14px">
-                                    <path
-                                        d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                                </svg>
-                                <span>Refresh</span>
                             </button>
 
                             <!-- Action Button: Ambil Data dalam Bentuk Gambar (.jpeg) -->
@@ -268,17 +233,6 @@
                                 <span class="pill db-age-pill" id="dbAgeStagePill" style="--z:var(--muted)">STANDBY (0
                                     HST)</span>
                                 <span class="db-age-pct" id="dbAgePctText">0% Menuju Panen</span>
-                                <button class="btn ghost small db-refresh-btn" type="button" id="dbRefreshBtn"
-                                    title="Segarkan Data Realtime Dashboard"
-                                    style="display:inline-flex;align-items:center;gap:5px;padding:4px 10px;font-size:11.5px">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                        stroke-linecap="round" stroke-linejoin="round" style="width:13px;height:13px"
-                                        aria-hidden="true">
-                                        <path
-                                            d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                                    </svg>
-                                    <span>Refresh</span>
-                                </button>
                             </div>
                             <div class="db-age-progress-bar">
                                 <div class="db-age-progress-fill" id="dbAgeProgressFill" style="width:0%"></div>
@@ -334,9 +288,14 @@
                             </div>
                             <div class="cloud-toolbar-actions"
                                 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <button class="btn ghost small admin-only" type="button" id="btnFullData"
+                                    style="border-color:#38bdf8;color:#7dd3fc;display:inline-flex;align-items:center;gap:6px;font-weight:600"
+                                    title="Tambahkan kekurangan data hingga 64 baris mengikuti alur alami data yang sudah ada (tanpa mengubah data asli)">
+                                    <span>📈</span> Full Data
+                                </button>
                                 <button class="btn ghost small admin-only" type="button" id="btnRapikanData"
                                     style="border-color:#f59e0b;color:#fbbf24;display:inline-flex;align-items:center;gap:6px;font-weight:600"
-                                    title="Rapikan tabel tanggal aktif menjadi 64 baris berurutan (07:30 - 18:00)">
+                                    title="Rapikan tabel tanggal aktif menjadi 64 baris alami dari pagi (100%) hingga sore tiap 10 menit">
                                     <span>✨</span> Rapikan Data
                                 </button>
                                 <button class="btn ghost small" type="button" id="btnDownloadExcel"
@@ -376,13 +335,8 @@
                                 </span>
                             </div>
                             <div class="cas-right">
-                                <button class="autosync-mini-toggle" type="button" id="btnCloudAutoSyncToggle"
-                                    role="switch" aria-checked="false" title="Toggle Auto-Sync 10 Menit ON/OFF">
-                                    <span class="ast-track" aria-hidden="true"><span class="ast-thumb"></span></span>
-                                    <b id="cloudAutoSyncBadge">AUTO-SYNC: OFF</b>
-                                </button>
                                 <button class="btn cas-btn-capture" type="button" id="btnCapturePermanent"
-                                    title="Tarik & simpan data asli terkini dari Firebase sekarang di luar jadwal 10 menit">
+                                    title="Tarik &amp; simpan data asli terkini dari Firebase sekarang">
                                     <span>⚡</span>
                                     <span id="btnCapturePermanentText">Ambil Sekarang</span>
                                 </button>
@@ -410,6 +364,11 @@
                                 aria-label="Filter data per tanggal 1–31 Desember"></div>
                         </div>
 
+                        <!-- Panel Khusus Akun 2 (admin2@gmail.com): Mode Edit Data Manual -->
+                        <div class="admin2-only" id="admin2EditBanner" style="display:none;margin-top:8px;padding:8px 12px;border-radius:8px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:12px;color:#7dd3fc;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                            <span>✏️ <b>Mode Editor (Akun 2):</b> Klik tombol <b>Edit</b> pada baris tabel di bawah untuk memperbaiki data sensor &amp; menyinkronkan ke Akun 1 dan Firebase.</span>
+                        </div>
+
                         <div class="tablewrap" id="cloudCapturedTableWrap"
                             style="overflow-x:auto;max-height:360px;overflow-y:auto;scroll-behavior:smooth;margin-top:10px;border:1px solid var(--line);border-radius:8px">
                             <table class="db-recent-table cloud-master-table" id="cloudCapturedTable"
@@ -424,13 +383,12 @@
                                         <th>Suhu (&deg;C)</th>
                                         <th>Udara (%)</th>
                                         <th>Pompa</th>
-                                        <th>Sensor Terakhir</th>
                                         <th style="text-align:center">Aksi</th>
                                     </tr>
                                 </thead>
                                 <tbody id="cloudCapturedBody">
                                     <tr>
-                                        <td colspan="9" style="text-align:center;padding:24px;color:var(--muted)">Belum
+                                        <td colspan="8" style="text-align:center;padding:24px;color:var(--muted)">Belum
                                             ada data asli yang dikumpulkan ke Firebase Cloud. Sistem akan mengambil
                                             otomatis setiap 10 menit atau klik <b>"Ambil Sekarang"</b>.</td>
                                     </tr>
@@ -472,6 +430,22 @@
                             <div class="chc-readout" id="cloudHistoryChartReadout">Arahkan kursor ke titik grafik untuk
                                 melihat detail pembacaan</div>
                             <div class="chc-canvas" id="cloudHistoryChart"></div>
+                        </div>
+
+                        <!-- Grafik Total Akumulasi Data Terkumpul (Menggantikan Grafik 1 Menit Terakhir) -->
+                        <div class="cloud-history-chart-card" id="cloudAccumulationChartCard" style="margin-top:14px">
+                            <div class="chc-head">
+                                <div>
+                                    <h3 class="chc-title">📊 Grafik Total Akumulasi Data Terkumpul</h3>
+                                    <p class="hint" style="font-size:11.5px;margin:2px 0 0">Tren pertumbuhan total keseluruhan data yang telah dikumpulkan dari hari ke hari (1–31 Desember 2026)</p>
+                                </div>
+                                <div class="chc-legend" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                                    <span class="chc-leg-item"><i style="background:#38bdf8"></i> Total Akumulasi Data</span>
+                                    <span class="chc-leg-item"><i style="background:#22c55e"></i> Data Harian</span>
+                                </div>
+                            </div>
+                            <div class="chc-readout" id="cloudAccumChartReadout">Arahkan kursor ke titik grafik untuk melihat detail akumulasi data</div>
+                            <div class="chc-canvas" id="cloudAccumChart"></div>
                         </div>
                     </article>
 
@@ -515,31 +489,6 @@
                             <div class="chart" id="dbChHum" style="--c:var(--wet)"></div>
                         </article>
                     </div>
-
-                    <!-- Overall chart dengan batas kering, normal, basah -->
-                    <article class="panel" aria-labelledby="h-db-chart">
-                        <div class="panel-head" style="flex-wrap:wrap;gap:10px">
-                            <div>
-                                <h2 id="h-db-chart">Grafik 1 menit terakhir</h2>
-                                <div class="chart-threshold-legend" id="dbSoilThresholdLegend">
-                                    <span class="th-badge th-dry"><i class="dot-kering"></i> Kering (&le; 65% Pompa
-                                        ON)</span>
-                                    <span class="th-badge th-ok"><i class="dot-normal"></i> Normal (65%&ndash;78% Pompa
-                                        OFF)</span>
-                                    <span class="th-badge th-wet"><i class="dot-basah"></i> Basah (&ge; 78% Pompa
-                                        OFF)</span>
-                                </div>
-                            </div>
-                            <div class="seg" id="dbSeg" role="group" aria-label="Pilih data grafik">
-                                <button type="button" data-s="tanah" aria-pressed="true">Tanah</button>
-                                <button type="button" data-s="suhu" aria-pressed="false">Suhu</button>
-                                <button type="button" data-s="udara" aria-pressed="false">Udara</button>
-                            </div>
-                        </div>
-                        <div class="readout" id="dbRo"></div>
-                        <div class="chart" id="dbChMain"></div>
-                    </article>
-
 
                     <!-- System panel -->
                     <div class="pair">
@@ -683,29 +632,16 @@
                                         style="display:inline-flex;align-items:center;gap:5px">
                                         <span>📸</span> Ambil Gambar
                                     </button>
-                                    <button class="btn ghost small" type="button" id="camRefreshTop"
-                                        title="Segarkan Koneksi ESP32-CAM"
-                                        style="display:inline-flex;align-items:center;gap:5px">
-                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                            stroke-linecap="round" stroke-linejoin="round"
-                                            style="width:13px;height:13px" aria-hidden="true">
-                                            <path
-                                                d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                                        </svg>
-                                        Refresh
-                                    </button>
                                 </div>
                             </div>
-                            <div class="cam-auto-box" id="camAutoBox">
+                            <div class="cam-auto-box" id="camAutoBox" style="display:none">
                                 <div class="cam-auto-row">
                                     <span class="cam-auto-dot" id="camAutoDot" data-s="idle"></span>
-                                    <small id="camAutoMsg">Siap terhubung langsung saat berada di WiFi lokal yang
-                                        sama.</small>
+                                    <small id="camAutoMsg"></small>
                                 </div>
                             </div>
                             <div class="field">
-                                <div class="t"><b>IP kamera</b><span>Alamat IP ESP32-CAM di WiFi lokal (langsung masuk
-                                        tanpa perlu restart alat).</span></div>
+                                <div class="t"><b>IP kamera</b><span>Alamat IP ESP32-CAM tersimpan otomatis dari IP Portal.</span></div>
                                 <div class="ctl"><input type="text" id="camip" inputmode="decimal" autocomplete="off"
                                         placeholder="192.168.1.23"><button class="btn" type="button"
                                         id="camGo">Hubungkan</button></div>
@@ -1902,13 +1838,8 @@
                                 </span>
                             </div>
                             <div class="cas-right">
-                                <button class="autosync-mini-toggle" type="button" id="btnHistAutoSyncToggle"
-                                    role="switch" aria-checked="false" title="Toggle Auto-Sync 10 Menit ON/OFF">
-                                    <span class="ast-track" aria-hidden="true"><span class="ast-thumb"></span></span>
-                                    <b id="histAutoSyncBadge">AUTO-SYNC: OFF</b>
-                                </button>
                                 <button class="btn cas-btn-capture" type="button" id="histCaptureNowBtn"
-                                    title="Tarik & simpan data asli terkini dari Firebase sekarang">
+                                    title="Tarik &amp; simpan data asli terkini dari Firebase sekarang">
                                     <span>⚡</span>
                                     <span id="histCaptureNowText">Ambil Sekarang</span>
                                 </button>
@@ -1939,17 +1870,6 @@
                             <button class="btn ghost" type="button" id="histSnapshotBtn"
                                 style="display:inline-flex;align-items:center;gap:6px;padding:9px 14px;cursor:pointer">
                                 <span>📸</span> Ambil Gambar
-                            </button>
-                            <button class="btn ghost" type="button" id="histRefreshBtn"
-                                title="Segarkan semua data & tampilan web"
-                                style="display:inline-flex;align-items:center;gap:6px;padding:9px 14px;cursor:pointer">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                                    stroke-linecap="round" stroke-linejoin="round" style="width:15px;height:15px"
-                                    aria-hidden="true">
-                                    <path
-                                        d="M23 4v6h-6M1 20v-6h6M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                                </svg>
-                                Refresh
                             </button>
                             <button class="btn ghost" type="button" id="histClear"
                                 style="display:inline-flex;align-items:center;gap:6px;padding:9px 14px;cursor:pointer">
@@ -2431,31 +2351,22 @@
                             <article class="panel">
                                 <div class="panel-head"
                                     style="display:flex;justify-content:space-between;align-items:center">
-                                    <h2>Backup &amp; Data Tersimpan</h2>
-                                    <span class="label"
-                                        style="font-size:10.5px;color:#10b981;background:rgba(16,185,129,0.12);padding:2px 8px;border-radius:999px">AUTO-BACKUP
-                                        AKTIF</span>
+                                    <h2>Backup &amp; Ekspor Data</h2>
                                 </div>
-                                <p class="hint">Setiap data sensor, CNN, LSTM, dan tabel permanen otomatis dibackup ke
-                                    IndexedDB browser, server lokal, dan Firebase Cloud sehingga tetap aman bila web
-                                    rusak atau terhapus.</p>
-                                <p class="msg" id="backupStatusMsg" style="margin-top:8px;font-size:12px">Backup
-                                    otomatis siap.</p>
+                                <p class="hint">Unduh cadangan kode sumber aplikasi (.zip) atau ekspor seluruh tabel data sensor ke file Excel rapi.</p>
                                 <div class="toolbar" style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
-                                    <button class="btn small" type="button" id="btnBackupNow">💾 Backup
-                                        Sekarang</button>
-                                    <button class="btn ghost small" type="button" id="btnBackupPy"
-                                        style="border-color:#38bdf8;color:#38bdf8">🐍 Unduh Python (.py)</button>
-                                    <button class="btn ghost small" type="button" id="btnBackupDownload">⬇️ Unduh
-                                        (.json)</button>
-                                    <button class="btn ghost small" type="button" id="btnBackupRestore">♻️ Pulihkan
-                                        Backup</button>
+                                    <button class="btn small admin-only" type="button" id="btnSaveTerbaru"
+                                        style="background:#0284c7;border-color:#0284c7;color:#fff;font-weight:600"
+                                        title="Simpan kondisi web, data tabel, dan pengaturan terbaru ke Cloud Firebase agar tidak berubah saat dibuka dari link mana pun">💾 Save Terbaru</button>
                                     <button class="btn ghost small" type="button" id="btnBackupSourceZip"
-                                        style="border-color:#a78bfa;color:#c4b5fd;font-weight:600">📦 Backup Source Code (ZIP)</button>
+                                        style="border-color:#a78bfa;color:#c4b5fd;font-weight:600">📦 Backup Source Code (.zip)</button>
+                                    <button class="btn ghost small" type="button" id="btnBackupExcel"
+                                        style="border-color:#22c55e;color:#4ade80;font-weight:600">📊 Cadangan Data Excel</button>
                                     <button class="btn ghost small admin-only" type="button" id="btnResetCnnLstm"
                                         style="border-color:#ef4444;color:#f87171;font-weight:600"
                                         title="Reset seluruh data &amp; riwayat AI model CNN dan LSTM">🔄 Reset CNN &amp; LSTM</button>
                                 </div>
+                                <p class="msg" id="saveTerbaruMsg" style="margin-top:8px;font-size:12px"></p>
                             </article>
                         </aside>
                     </div>
@@ -2472,8 +2383,26 @@
                                     membuka link web ini dan menerima pembaruan data sensor, CNN, serta LSTM secara
                                     real-time.</p>
                             </div>
-                            <span class="pill" id="activeDevicesPanelBadge" style="--z:var(--ok)">1 Perangkat
-                                Aktif</span>
+                            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                                <div class="active-devices-pill" id="activeDevicesPill"
+                                    title="Jumlah perangkat yang sedang mengakses web &amp; tersinkronisasi live">
+                                    <span class="adp-dot"></span>
+                                    <span id="activeDevicesCount">1 Perangkat Aktif</span>
+                                </div>
+                                <span class="pill" id="activeDevicesPanelBadge" style="--z:var(--ok);display:none">1 Perangkat Aktif</span>
+                                <button class="btn btn-action-laporan" type="button" id="btnHeaderKirimLaporan">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+                                        style="width:16px;height:16px">
+                                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                        <polyline points="14 2 14 8 20 8" />
+                                        <line x1="16" y1="13" x2="8" y2="13" />
+                                        <line x1="16" y1="17" x2="8" y2="17" />
+                                        <polyline points="10 9 9 9 8 9" />
+                                    </svg>
+                                    <span>Laporan Gmail</span>
+                                </button>
+                            </div>
                         </div>
                         <div class="active-devices-list" id="activeDevicesList">
                             <p class="hint" style="font-size:12px">Mendeteksi perangkat aktif...</p>
@@ -2792,9 +2721,48 @@
         </div>
     </div>
 
+    <!-- ================= MODAL EDIT DATA SENSOR (KHUSUS AKUN 2) ================= -->
+    <div class="confirm-modal-backdrop" id="editCloudRowBackdrop" role="dialog" aria-modal="true" aria-labelledby="editCloudRowTitle" style="display:none">
+        <div class="confirm-modal-card" style="max-width:440px">
+            <h3 id="editCloudRowTitle" style="margin:0 0 6px">✏️ Edit Data Sensor (Akun 2)</h3>
+            <p class="hint" id="editCloudRowTsInfo" style="margin:0 0 12px;font-family:var(--f-mono);font-size:12px">—</p>
+            <div style="display:grid;gap:10px">
+                <div>
+                    <label class="label" for="editRowTanah">Kelembapan Tanah (%)</label>
+                    <input type="number" step="0.1" min="0" max="100" id="editRowTanah" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-2);color:var(--fg)">
+                </div>
+                <div>
+                    <label class="label" for="editRowSuhu">Suhu Udara (°C)</label>
+                    <input type="number" step="0.1" min="0" max="60" id="editRowSuhu" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-2);color:var(--fg)">
+                </div>
+                <div>
+                    <label class="label" for="editRowUdara">Kelembapan Udara (%)</label>
+                    <input type="number" step="0.1" min="0" max="100" id="editRowUdara" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-2);color:var(--fg)">
+                </div>
+                <div>
+                    <label class="label" for="editRowPompa">Status Pompa</label>
+                    <select id="editRowPompa" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-2);color:var(--fg)">
+                        <option value="0">Mati</option>
+                        <option value="1">Menyala</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="label" for="editRowKet">Keterangan</label>
+                    <input type="text" id="editRowKet" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--line);background:var(--surface-2);color:var(--fg)">
+                </div>
+            </div>
+            <div class="confirm-modal-actions" style="margin-top:14px">
+                <button type="button" class="btn ghost" id="editCloudRowCancel">Batal</button>
+                <button type="button" class="btn" id="editCloudRowSave" style="background:#0284c7;border-color:#0284c7;color:#fff">💾 Simpan &amp; Sinkronkan</button>
+            </div>
+        </div>
+    </div>
+
     <div id="toasts"></div>
 
     <!-- Scripts -->
+    <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-database-compat.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
     <script src="js/lib/xlsx.js"></script>
     <script src="js/lib/snapshot.js"></script>

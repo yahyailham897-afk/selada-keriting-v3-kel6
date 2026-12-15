@@ -1,4 +1,10 @@
 {
-  "functions": { "api/index.py": { "maxDuration": 60, "includeFiles": "**" } },
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 60,
+      "includeFiles": "backend/**",
+      "excludeFiles": "{backend/cache/**,backend/tests/**,**/__pycache__/**}"
+    }
+  },
   "rewrites": [{ "source": "/api/(.*)", "destination": "/api/index.py" }]
 }

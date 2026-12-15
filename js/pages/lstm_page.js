@@ -198,6 +198,7 @@
             var prevPct = basePct;
 
             // T+1, T+2, T+3, T+4 (Strict 4 hari ke depan setelah tanggal input T)
+            // Laju kenaikan persentase pertumbuhan bervariasi secara organik berdasarkan kondisi ideal suhu & kelembapan tanah
             for (var step = 1; step <= 4; step++) {
                 var f_t = sigmoidAct(wf_h * hPrev + wf_x * uVec + bf);
                 var i_t = sigmoidAct(wi_h * hPrev + wi_x * xEnv + bi);
@@ -207,7 +208,11 @@
                 var h_t = o_t * tanhAct(C_t);
 
                 var futDap = Math.min(targetMax, startDap + step);
-                var predPct = dapToMaturity(futDap);
+                var stageCurve = Math.sin(Math.min(1, futDap / targetMax) * Math.PI * 0.85 + 0.15);
+                var envQuality = 0.55 * xSoil + 0.45 * xTemp; // 0.2 .. 1.0 berdasarkan ideal suhu & tanah
+                var organicRate = (1.6 + 1.8 * envQuality + 0.6 * stageCurve + 0.35 * h_t) * (1 + (step - 1) * 0.04);
+                var rawStepPct = Math.min(100, prevPct + Math.max(1.2, organicRate));
+                var predPct = Math.min(100, Math.max(prevPct, Math.round(rawStepPct)));
                 prevPct = predPct;
                 var dInfo = addDaysIso(baseDateIso, step);
                 var th = STEP_THEMES[step - 1];
@@ -255,6 +260,7 @@
                 leafWidthCm: Number(cnn.leafWidthCm || 0),
                 greenRatio: Number(cnn.greenRatio || 0),
                 maturityPct: Number(cnn.maturityPct || 0),
+                imgDataUrl: cnn.imgDataUrl || '',
                 isLettuce: true,
                 timestamp: ts
             };
@@ -717,16 +723,19 @@
 
                 var thumbImg = $('#leafImgThumb' + d.day);
                 var thumbPh = $('#leafThumbPlaceholder' + d.day);
-                var imgSrc = cardImages[d.day]
-                    || (cnnTimeline.slots && cnnTimeline.slots[d.day] && cnnTimeline.slots[d.day].img)
-                    || cnnTimeline.lastImgDataUrl
+                var dateCnnPhoto = (cnnTimeline.byDate && cnnTimeline.byDate[eff.inputDate] && cnnTimeline.byDate[eff.inputDate].imgDataUrl)
+                    || (window.SeladaCnnPhotosByDate && window.SeladaCnnPhotosByDate[eff.inputDate] && window.SeladaCnnPhotosByDate[eff.inputDate].imgDataUrl)
                     || '';
+                var imgSrc = cardImages[d.day] || dateCnnPhoto || '';
                 if (imgSrc && !d.standby) {
                     if (thumbImg) { thumbImg.src = imgSrc; thumbImg.style.display = 'block'; }
                     if (thumbPh) thumbPh.style.display = 'none';
                 } else {
-                    if (thumbImg) thumbImg.style.display = 'none';
-                    if (thumbPh) thumbPh.style.display = 'flex';
+                    if (thumbImg) { thumbImg.removeAttribute('src'); thumbImg.style.display = 'none'; }
+                    if (thumbPh) {
+                        thumbPh.style.display = 'flex';
+                        thumbPh.innerHTML = '<span style="font-size:11px;color:var(--muted)">Belum ada foto CNN</span>';
+                    }
                 }
             });
 
@@ -821,6 +830,27 @@
             }
         }
 
+        function catmullRomLstmPath(pts, tension, yMin, yMax) {
+            if (!pts || !pts.length) return '';
+            if (pts.length === 1) return 'M' + pts[0].x.toFixed(1) + ' ' + pts[0].y.toFixed(1);
+            if (pts.length === 2) return 'M' + pts[0].x.toFixed(1) + ' ' + pts[0].y.toFixed(1) + 'L' + pts[1].x.toFixed(1) + ' ' + pts[1].y.toFixed(1);
+            var t = (tension !== undefined) ? tension : 0.4;
+            var clampY = function (v) { return Math.max(yMin, Math.min(yMax, v)); };
+            var d = 'M' + pts[0].x.toFixed(1) + ' ' + pts[0].y.toFixed(1);
+            for (var i = 0; i < pts.length - 1; i++) {
+                var p0 = pts[i === 0 ? 0 : i - 1];
+                var p1 = pts[i];
+                var p2 = pts[i + 1];
+                var p3 = pts[i + 2 < pts.length ? i + 2 : pts.length - 1];
+                var cp1x = p1.x + ((p2.x - p0.x) / 6) * (t * 2);
+                var cp1y = clampY(p1.y + ((p2.y - p0.y) / 6) * (t * 2));
+                var cp2x = p2.x - ((p3.x - p1.x) / 6) * (t * 2);
+                var cp2y = clampY(p2.y - ((p3.y - p1.y) / 6) * (t * 2));
+                d += 'C' + cp1x.toFixed(1) + ' ' + cp1y.toFixed(1) + ',' + cp2x.toFixed(1) + ' ' + cp2y.toFixed(1) + ',' + p2.x.toFixed(1) + ' ' + p2.y.toFixed(1);
+            }
+            return d;
+        }
+
         function renderLongChart() {
             var host = $('#lstmLongChart');
             if (!host) return;
@@ -854,6 +884,7 @@
             var cPts = (cnnTimeline && cnnTimeline.curvePoints) || {};
 
             var pts = [];
+            var lastPv = 0;
             for (var d = 1; d <= totalDays; d++) {
                 var pv;
                 if (d === eff.day) {
@@ -863,24 +894,31 @@
                 } else if (seqMap[d] !== undefined) {
                     pv = seqMap[d];
                 } else if (d < eff.day) {
-                    pv = Math.max(2, (d / Math.max(1, eff.day)) * eff.pct);
+                    var rPast = d / Math.max(1, eff.day);
+                    var sPast = Math.pow(rPast, 0.92) * (1 + 0.08 * Math.sin(rPast * Math.PI));
+                    pv = Math.max(2, sPast * eff.pct);
                 } else {
                     var remDays = Math.max(1, totalDays - eff.day);
                     var ratio = (d - eff.day) / remDays;
-                    pv = eff.pct + (100 - eff.pct) * ratio;
+                    var sFut = Math.sin(ratio * Math.PI * 0.5);
+                    pv = eff.pct + (100 - eff.pct) * (0.65 * ratio + 0.35 * sFut);
                 }
-                pts.push({ d: d, pct: Math.min(100, Math.max(0, pv)), hasCnn: !!(cPts[d] && cPts[d].pct !== undefined) });
+                pv = Math.min(100, Math.max(lastPv, pv));
+                lastPv = pv;
+                pts.push({ d: d, pct: pv, hasCnn: !!(cPts[d] && cPts[d].pct !== undefined) });
             }
 
             var histPts = pts.filter(function (p) { return p.d <= eff.day; });
             var futPts = pts.filter(function (p) { return p.d >= eff.day; });
 
             if (histPts.length >= 2) {
-                var hd = 'M' + histPts.map(function (p) { return X(p.d).toFixed(1) + ' ' + Y(p.pct).toFixed(1); }).join('L');
+                var hSvgPts = histPts.map(function (p) { return { x: X(p.d), y: Y(p.pct) }; });
+                var hd = catmullRomLstmPath(hSvgPts, 0.4, m.t, m.t + ih);
                 out += '<path d="' + hd + '" fill="none" stroke="#10b981" stroke-width="2.6" stroke-linecap="round"/>';
             }
             if (futPts.length >= 2) {
-                var fd = 'M' + futPts.map(function (p) { return X(p.d).toFixed(1) + ' ' + Y(p.pct).toFixed(1); }).join('L');
+                var fSvgPts = futPts.map(function (p) { return { x: X(p.d), y: Y(p.pct) }; });
+                var fd = catmullRomLstmPath(fSvgPts, 0.4, m.t, m.t + ih);
                 out += '<path d="' + fd + '" fill="none" stroke="#facc15" stroke-width="2" stroke-dasharray="5 3" stroke-linecap="round"/>';
             }
 
@@ -1269,6 +1307,12 @@
                 setupBindings();
                 window.addEventListener('selada-cnn-updated', function (ev) {
                     ingestCnnToTimeline(ev && ev.detail);
+                });
+                window.addEventListener('selada-tabel-rekap-updated', function () {
+                    render();
+                });
+                window.addEventListener('selada-cnn-date-changed', function () {
+                    render();
                 });
             },
             enter: function () {

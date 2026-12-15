@@ -83,9 +83,8 @@ def firebase_of(b):
 # ---------- API ----------
 @app.get("/api/health")
 def health():
-    import numpy
     return ok({"status": "ok", "local": not CAM.is_vercel(), "serverless": bool(CAM.is_vercel() or C.IS_SERVERLESS),
-               "time": datetime.now(timezone.utc).isoformat(), "numpy": numpy.__version__,
+               "time": datetime.now(timezone.utc).isoformat(), "numpy": None,
                "default_firebase": C.DEFAULT_FIREBASE_URL,
                "auto_sync_enabled": _is_auto_sync_enabled(),
                "config": {"window_hours": C.WINDOW_HOURS, "horizon_hours": C.HORIZON_HOURS, "auto_capture_interval_sec": C.AUTO_CAPTURE_INTERVAL_SEC}})
